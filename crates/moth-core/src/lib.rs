@@ -9,8 +9,13 @@ pub mod bytes;
 pub mod error;
 pub mod if_range;
 pub mod planner;
+pub mod queue_plan;
 pub mod rate_limiter;
 pub mod types;
 
 pub use error::{EngineError, is_canceled};
+pub use queue_plan::{
+    CreateQueuePlanRequest, QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus,
+    QueuePlanStrategy,
+};
 pub use types::*;

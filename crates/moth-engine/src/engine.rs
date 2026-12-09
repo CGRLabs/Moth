@@ -10,17 +10,18 @@
 //! them into `EngineEvent`s on a broadcast channel for the UI/CLI, updates live
 //! speed, and pumps the queue when a slot frees up.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use moth_core::rate_limiter::CompositeRateLimiter;
 use moth_core::{
-    AddDownloadRequest, Download, DownloadCategory, DownloadId, DownloadSnapshot, DownloadStatus,
-    EngineError, EngineStats, ErrorCode, TransferSettings,
+    AddDownloadRequest, CreateQueuePlanRequest, Download, DownloadCategory, DownloadId,
+    DownloadSnapshot, DownloadStatus, EngineError, EngineStats, ErrorCode, QueuePlan,
+    QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy, TransferSettings,
 };
-use moth_db::{Database, DownloadPatch, DownloadRepository};
+use moth_db::{Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
 use moth_net::{CancelToken, HttpClient};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
@@ -37,11 +38,21 @@ pub enum EngineEvent {
     Failed { id: DownloadId, code: ErrorCode, message: String },
     Removed { id: DownloadId },
     QueueChanged,
+    QueuePlansChanged(Vec<QueuePlan>),
 }
 
 struct RunningTask {
     cancel: CancelToken,
     handle: tokio::task::JoinHandle<()>,
+}
+
+/// Queue constraints derived from persisted plans for one pump decision.
+#[derive(Default)]
+struct PlanContext {
+    /// Downloads owned by scheduled plans; the ordinary queue may not start them.
+    reserved: HashSet<DownloadId>,
+    /// Running focus plan: only these downloads may start.
+    focus: Option<HashSet<DownloadId>>,
 }
 
 struct EngineInner {
@@ -57,6 +68,9 @@ struct EngineInner {
     total_speed: AtomicU64,
     session_bytes: AtomicU64,
     started_at: Instant,
+    /// One-second plan scheduler; absent until `start` and after `shutdown`.
+    scheduler: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    shutting_down: AtomicBool,
 }
 
 /// Handle to the running engine. Cloneable; all clones share one engine.
@@ -88,6 +102,8 @@ impl DownloadEngine {
             total_speed: AtomicU64::new(0),
             session_bytes: AtomicU64::new(0),
             started_at: Instant::now(),
+            scheduler: StdMutex::new(None),
+            shutting_down: AtomicBool::new(false),
         });
 
         // Forward task events to subscribers and keep live counters current.
@@ -126,27 +142,41 @@ impl DownloadEngine {
         self.inner.events.subscribe()
     }
 
-    /// Runs crash recovery, then resumes interrupted work. Call once at startup.
+    /// Runs crash recovery, restores persisted queue plans, then resumes
+    /// interrupted work. Call once at startup.
     pub async fn start(&self) -> Result<RecoveryReport, EngineError> {
         let report = {
             let db = self.lock_db()?;
             run_recovery(&db, RecoveryOptions::default()).await?
         };
-        {
+        // A running plan owns its selected rows: recovery may have paused them,
+        // so restore them before the ordinary resume pass.
+        self.restore_running_queue_plans();
+        let ids: Vec<DownloadId> = {
             let db = self.lock_db()?;
-            let repo = DownloadRepository::new(&db);
-            for download in repo.list().map_err(db_error)? {
-                if matches!(
-                    download.status,
-                    DownloadStatus::Queued
-                        | DownloadStatus::Connecting
-                        | DownloadStatus::Downloading
-                        | DownloadStatus::Scheduled
-                ) {
-                    self.enqueue(&download.id)?;
-                }
-            }
+            DownloadRepository::new(&db)
+                .list()
+                .map_err(db_error)?
+                .into_iter()
+                .filter(|download| {
+                    matches!(
+                        download.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Connecting
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Scheduled
+                    )
+                })
+                .map(|download| download.id)
+                .collect()
+        };
+        for id in ids {
+            self.enqueue(&id)?;
         }
+        // Apply transitions that came due while the app was closed before the
+        // periodic ticker takes over.
+        self.tick_queue_plans();
+        self.start_scheduler();
         self.pump();
         info!(repaired = report.repaired, "Engine started");
         Ok(report)
@@ -388,6 +418,149 @@ impl DownloadEngine {
         Ok(())
     }
 
+    // --- queue plans ---------------------------------------------------------
+
+    /// Every persisted plan, newest start first (the repository's order).
+    pub fn list_queue_plans(&self) -> Result<Vec<QueuePlan>, EngineError> {
+        let db = self.lock_db()?;
+        QueuePlanRepository::new(&db).list().map_err(db_error)
+    }
+
+    /// Validates and persists a new scheduled plan, returning the full list.
+    pub fn create_queue_plan(
+        &self,
+        request: CreateQueuePlanRequest,
+    ) -> Result<Vec<QueuePlan>, EngineError> {
+        let end = request
+            .duration_minutes
+            .checked_mul(moth_core::queue_plan::MINUTE_MS)
+            .and_then(|duration| request.starts_at.checked_add(duration))
+            .ok_or_else(|| {
+                EngineError::new(ErrorCode::PreconditionFailed, "Plan end time is out of range")
+            })?;
+        {
+            let db = self.lock_db()?;
+            let existing_plans = QueuePlanRepository::new(&db).list().map_err(db_error)?;
+            let downloads = DownloadRepository::new(&db);
+            let mut seen = HashSet::with_capacity(request.download_ids.len());
+            for id in &request.download_ids {
+                if !seen.insert(id.clone()) {
+                    return Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        "A selected download appears more than once in the plan",
+                    ));
+                }
+                let download = downloads.get(id).map_err(db_error)?.ok_or_else(|| {
+                    EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        "A selected download no longer exists",
+                    )
+                })?;
+                if !matches!(
+                    download.status,
+                    DownloadStatus::Queued | DownloadStatus::Paused
+                ) {
+                    return Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!(
+                            "{} must be queued or paused to add it to a plan",
+                            download.filename
+                        ),
+                    ));
+                }
+                if existing_plans
+                    .iter()
+                    .any(|plan| plan.is_active() && plan.download_ids.contains(id))
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("{} is already reserved by another plan", download.filename),
+                    ));
+                }
+            }
+            let selected: HashSet<&str> =
+                request.download_ids.iter().map(String::as_str).collect();
+            for plan in &existing_plans {
+                if !plan.is_active() {
+                    continue;
+                }
+                if !(request.starts_at < plan.ends_at() && plan.starts_at < end) {
+                    continue;
+                }
+                let shares_downloads = plan
+                    .download_ids
+                    .iter()
+                    .any(|id| selected.contains(id.as_str()));
+                if plan.mode == QueuePlanMode::Focus
+                    || request.mode == QueuePlanMode::Focus
+                    || shares_downloads
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!(
+                            "This plan conflicts with \"{}\". Overlapping window plans must use different downloads; only one focus plan can own the queue at a time.",
+                            plan.name
+                        ),
+                    ));
+                }
+            }
+            let plan = QueuePlan {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: request.name,
+                download_ids: request.download_ids,
+                starts_at: request.starts_at,
+                duration_minutes: request.duration_minutes,
+                mode: request.mode,
+                strategy: request.strategy,
+                end_action: request.end_action,
+                status: QueuePlanStatus::Scheduled,
+                created_at: now_ms(),
+                ended_at: None,
+            };
+            QueuePlanRepository::new(&db)
+                .insert(&plan)
+                .map_err(db_error)?;
+        }
+        self.sort_queue();
+        self.emit_queue_plans_changed();
+        self.pump();
+        self.list_queue_plans()
+    }
+
+    /// Cancels a scheduled/running plan, releasing its reservation.
+    pub fn cancel_queue_plan(&self, id: &str) -> Result<Vec<QueuePlan>, EngineError> {
+        let plan = self.require_queue_plan(id)?;
+        if plan.is_active() {
+            {
+                let db = self.lock_db()?;
+                QueuePlanRepository::new(&db)
+                    .update_status(&plan.id, QueuePlanStatus::Canceled, Some(now_ms()))
+                    .map_err(db_error)?;
+            }
+            self.sort_queue();
+            self.emit_queue_plans_changed();
+            self.pump();
+        }
+        self.list_queue_plans()
+    }
+
+    /// Deletes a finished plan. Active plans must be canceled first.
+    pub fn remove_queue_plan(&self, id: &str) -> Result<Vec<QueuePlan>, EngineError> {
+        let plan = self.require_queue_plan(id)?;
+        if plan.is_active() {
+            return Err(EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "Cancel a scheduled or running plan before removing it",
+            ));
+        }
+        {
+            let db = self.lock_db()?;
+            QueuePlanRepository::new(&db).remove(id).map_err(db_error)?;
+        }
+        self.emit_queue_plans_changed();
+        self.list_queue_plans()
+    }
+
     pub fn settings(&self) -> TransferSettings {
         self.inner
             .settings
@@ -444,6 +617,12 @@ impl DownloadEngine {
 
     /// Stops every task and waits for them to finish.
     pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.inner.scheduler.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
         let running: Vec<RunningTask> = {
             let mut map = match self.inner.running.lock() {
                 Ok(map) => map,
@@ -526,6 +705,241 @@ impl DownloadEngine {
         self.inner.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn require_queue_plan(&self, id: &str) -> Result<QueuePlan, EngineError> {
+        let db = self.lock_db()?;
+        QueuePlanRepository::new(&db)
+            .get(id)
+            .map_err(db_error)?
+            .ok_or_else(|| {
+                EngineError::new(ErrorCode::PreconditionFailed, "Queue plan not found")
+            })
+    }
+
+    fn emit_queue_plans_changed(&self) {
+        if let Ok(plans) = self.list_queue_plans() {
+            let _ = self.inner.events.send(EngineEvent::QueuePlansChanged(plans));
+        }
+    }
+
+    /// Recovery pauses interrupted rows; an active persisted plan owns its
+    /// selected items, so put them back in the queue.
+    fn restore_running_queue_plans(&self) {
+        let plans = match self.list_queue_plans() {
+            Ok(plans) => plans,
+            Err(error) => {
+                warn!(error = %error, "Could not restore queue plans");
+                return;
+            }
+        };
+        for plan in plans
+            .into_iter()
+            .filter(|plan| plan.status == QueuePlanStatus::Running)
+        {
+            for id in plan.download_ids {
+                let paused = self
+                    .require_download(&id)
+                    .map(|download| download.status == DownloadStatus::Paused)
+                    .unwrap_or(false);
+                if paused {
+                    if let Err(error) = self.patch(
+                        &id,
+                        &DownloadPatch::new()
+                            .status(DownloadStatus::Queued)
+                            .error(None, None),
+                    ) {
+                        warn!(id, error = %error, "Could not requeue a planned download");
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_queue_plan(&self, plan: &QueuePlan, pause_remaining: bool) {
+        if pause_remaining {
+            for id in &plan.download_ids {
+                let Ok(download) = self.require_download(id) else {
+                    continue;
+                };
+                if matches!(
+                    download.status,
+                    DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Canceled
+                ) {
+                    continue;
+                }
+                if matches!(
+                    download.status,
+                    DownloadStatus::Downloading | DownloadStatus::Connecting
+                ) {
+                    let _ = self.pause(id);
+                } else if download.status == DownloadStatus::Queued {
+                    self.dequeue(id);
+                    let _ =
+                        self.patch(id, &DownloadPatch::new().status(DownloadStatus::Paused));
+                }
+            }
+        }
+        {
+            let Ok(db) = self.lock_db() else {
+                return;
+            };
+            if let Err(error) = QueuePlanRepository::new(&db).update_status(
+                &plan.id,
+                QueuePlanStatus::Completed,
+                Some(now_ms()),
+            ) {
+                warn!(id = %plan.id, error = %error, "Could not complete queue plan");
+            }
+        }
+        self.sort_queue();
+        self.emit_queue_plans_changed();
+        self.pump();
+    }
+
+    /// Advances plan state: starts due plans, keeps running members queued and
+    /// closes finished or expired windows. The scheduler calls this each second.
+    fn tick_queue_plans(&self) {
+        let now = now_ms();
+        let plans = match self.list_queue_plans() {
+            Ok(plans) => plans,
+            Err(error) => {
+                warn!(error = %error, "Could not evaluate queue plans");
+                return;
+            }
+        };
+        let mut should_pump = false;
+
+        for plan in &plans {
+            if plan.status != QueuePlanStatus::Scheduled || plan.starts_at > now {
+                continue;
+            }
+            {
+                let Ok(db) = self.lock_db() else {
+                    return;
+                };
+                if let Err(error) =
+                    QueuePlanRepository::new(&db).update_status(
+                        &plan.id,
+                        QueuePlanStatus::Running,
+                        None,
+                    )
+                {
+                    warn!(id = %plan.id, error = %error, "Could not start queue plan");
+                    continue;
+                }
+            }
+            for id in &plan.download_ids {
+                match self.require_download(id) {
+                    Ok(download) if download.status == DownloadStatus::Paused => {
+                        if self
+                            .patch(
+                                id,
+                                &DownloadPatch::new()
+                                    .status(DownloadStatus::Queued)
+                                    .error(None, None),
+                            )
+                            .is_ok()
+                        {
+                            let _ = self.enqueue(id);
+                            should_pump = true;
+                        }
+                    }
+                    Ok(download) if download.status == DownloadStatus::Queued => {
+                        let _ = self.enqueue(id);
+                        should_pump = true;
+                    }
+                    _ => {}
+                }
+            }
+            info!(
+                id = %plan.id,
+                mode = plan.mode.as_str(),
+                strategy = plan.strategy.as_str(),
+                "Queue plan started"
+            );
+            self.emit_queue_plans_changed();
+            self.sort_queue();
+        }
+
+        // Re-read: the first pass changed statuses.
+        let plans = self.list_queue_plans().unwrap_or_default();
+        for plan in &plans {
+            if plan.status != QueuePlanStatus::Running {
+                continue;
+            }
+            for id in &plan.download_ids {
+                if let Ok(download) = self.require_download(id) {
+                    if download.status == DownloadStatus::Queued && !self.queue_contains(id) {
+                        let _ = self.enqueue(id);
+                        should_pump = true;
+                    }
+                }
+            }
+            let all_finished = plan.download_ids.iter().all(|id| {
+                match self.require_download(id) {
+                    Ok(download) => matches!(
+                        download.status,
+                        DownloadStatus::Completed
+                            | DownloadStatus::Failed
+                            | DownloadStatus::Canceled
+                    ),
+                    Err(_) => true,
+                }
+            });
+            if all_finished {
+                self.finish_queue_plan(plan, false);
+            } else if plan.ends_at() <= now {
+                self.finish_queue_plan(plan, plan.end_action == QueuePlanEndAction::Pause);
+            }
+        }
+        if should_pump {
+            self.pump();
+        }
+    }
+
+    /// What persisted plans allow the pump to start right now.
+    fn plan_context(&self) -> PlanContext {
+        let plans = self.list_queue_plans().unwrap_or_default();
+        let mut context = PlanContext::default();
+        for plan in plans {
+            match plan.status {
+                QueuePlanStatus::Scheduled => context.reserved.extend(plan.download_ids),
+                QueuePlanStatus::Running
+                    if plan.mode == QueuePlanMode::Focus && context.focus.is_none() =>
+                {
+                    context.focus = Some(plan.download_ids.into_iter().collect());
+                }
+                _ => {}
+            }
+        }
+        context
+    }
+
+    fn start_scheduler(&self) {
+        let Ok(mut slot) = self.inner.scheduler.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let engine = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if engine.inner.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                engine.tick_queue_plans();
+            }
+        });
+        *slot = Some(handle);
+    }
+
+    fn queue_contains(&self, id: &str) -> bool {
+        self.queue().iter().any(|queued| queued == id)
+    }
+
     fn require_download(&self, id: &str) -> Result<Download, EngineError> {
         let db = self.lock_db()?;
         DownloadRepository::new(&db)
@@ -562,20 +976,104 @@ impl DownloadEngine {
         self.notify_queue_changed();
     }
 
+    /// Orders the queue by the running plan (selected first, then the plan's
+    /// strategy), then by priority and age.
     fn sort_queue(&self) {
-        let priorities: HashMap<String, (i64, i64)> = self
-            .lock_db()
-            .ok()
-            .and_then(|db| DownloadRepository::new(&db).list().ok())
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| (row.id, (row.priority, row.created_at)))
+        struct SortRow {
+            priority: i64,
+            created_at: i64,
+            file_size: u64,
+        }
+        let default_row = SortRow {
+            priority: i64::MAX,
+            created_at: i64::MAX,
+            file_size: 0,
+        };
+        let (plans, rows): (Vec<QueuePlan>, HashMap<String, SortRow>) = match self.lock_db() {
+            Ok(db) => {
+                let plans = QueuePlanRepository::new(&db).list().unwrap_or_default();
+                let rows = DownloadRepository::new(&db)
+                    .list()
+                    .map(|downloads| {
+                        downloads
+                            .into_iter()
+                            .map(|download| {
+                                (
+                                    download.id,
+                                    SortRow {
+                                        priority: download.priority,
+                                        created_at: download.created_at,
+                                        file_size: download.file_size,
+                                    },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (plans, rows)
+            }
+            Err(_) => (Vec::new(), HashMap::new()),
+        };
+        let active_plan = plans
+            .into_iter()
+            .find(|plan| plan.status == QueuePlanStatus::Running);
+        let active_ids: HashSet<String> = active_plan
+            .as_ref()
+            .map(|plan| plan.download_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        let active_order: HashMap<String, usize> = active_plan
+            .as_ref()
+            .map(|plan| {
+                plan.download_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| (id.clone(), index))
                     .collect()
             })
             .unwrap_or_default();
+        let smallest_first = active_plan
+            .as_ref()
+            .is_some_and(|plan| plan.strategy == QueuePlanStrategy::SmallestFirst);
+
         if let Ok(mut queue) = self.inner.queue.lock() {
             let mut sorted: Vec<DownloadId> = queue.drain(..).collect();
-            sorted.sort_by_key(|id| priorities.get(id).copied().unwrap_or((i64::MAX, i64::MAX)));
+            sorted.sort_by(|a, b| {
+                let left = rows.get(a).unwrap_or(&default_row);
+                let right = rows.get(b).unwrap_or(&default_row);
+                let left_active = active_ids.contains(a);
+                let right_active = active_ids.contains(b);
+                if left_active != right_active {
+                    return if left_active {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    };
+                }
+                if left_active && right_active && smallest_first {
+                    let left_size = if left.file_size > 0 {
+                        left.file_size
+                    } else {
+                        u64::MAX
+                    };
+                    let right_size = if right.file_size > 0 {
+                        right.file_size
+                    } else {
+                        u64::MAX
+                    };
+                    if left_size != right_size {
+                        return left_size.cmp(&right_size);
+                    }
+                }
+                if left.priority != right.priority {
+                    return left.priority.cmp(&right.priority);
+                }
+                if left_active && right_active {
+                    let left_index = active_order.get(a).copied().unwrap_or(0);
+                    let right_index = active_order.get(b).copied().unwrap_or(0);
+                    return left_index.cmp(&right_index);
+                }
+                left.created_at.cmp(&right.created_at)
+            });
             queue.extend(sorted);
         }
     }
@@ -585,6 +1083,10 @@ impl DownloadEngine {
     }
 
     /// Starts queued downloads while slots are free. Re-entrancy guarded.
+    ///
+    /// A scheduled plan reserves its downloads, and a running focus plan
+    /// restricts new starts to its selected set. Running transfers are never
+    /// disturbed here.
     fn pump(&self) {
         if self.inner.pumping.swap(true, Ordering::SeqCst) {
             return;
@@ -594,7 +1096,20 @@ impl DownloadEngine {
             if self.running().len() >= max_concurrent {
                 break;
             }
-            let next = self.queue().pop_front();
+            let context = self.plan_context();
+            let next = {
+                let running = self.running();
+                let mut queue = self.queue();
+                let position = queue.iter().position(|id| {
+                    !running.contains_key(id)
+                        && !context.reserved.contains(id)
+                        && context
+                            .focus
+                            .as_ref()
+                            .is_none_or(|focus| focus.contains(id))
+                });
+                position.and_then(|index| queue.remove(index))
+            };
             let Some(id) = next else {
                 break;
             };
