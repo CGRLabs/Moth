@@ -19,6 +19,7 @@ use moth_core::{
 use moth_db::schema::migrate;
 use moth_db::Database;
 use moth_engine::{DownloadEngine, EngineEvent};
+use moth_ingest::{ensure_token, start_ingest_server, IngestConfig, DEFAULT_INGEST_PORT};
 use moth_net::HttpClient;
 use tokio::sync::broadcast;
 
@@ -34,6 +35,7 @@ async fn run() -> Result<(), EngineError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("download") => download(&args[1..]).await,
+        Some("serve") => serve(&args[1..]).await,
         Some("help") | Some("--help") | Some("-h") | None => {
             print_help();
             Ok(())
@@ -50,12 +52,15 @@ fn print_help() {
     println!();
     println!("Usage:");
     println!("  moth download <url> --output <file> [options]");
+    println!("  moth serve [--data-dir <dir>] [--port <port>] [--download-dir <dir>]");
     println!();
     println!("Options:");
     println!("  --output, -o <file>   Final path for the downloaded file");
     println!("  --data-dir <dir>     Where moth.db lives (default ./.moth)");
     println!("  --sha256 <hex>       Expected SHA-256 digest");
     println!("  --connections <n>    Parallel range connections");
+    println!("  --port <port>        Ingest port for `serve` (default {DEFAULT_INGEST_PORT})");
+    println!("  --download-dir <dir> Where served downloads are saved");
 }
 
 async fn download(args: &[String]) -> Result<(), EngineError> {
@@ -190,6 +195,92 @@ async fn download(args: &[String]) -> Result<(), EngineError> {
             format!("Download stopped with status {status:?}"),
         )),
     }
+}
+
+/// Runs the local agent/browser endpoint over the engine until Ctrl+C.
+async fn serve(args: &[String]) -> Result<(), EngineError> {
+    let mut data_dir = PathBuf::from(".moth");
+    let mut port = DEFAULT_INGEST_PORT;
+    let mut download_dir: Option<PathBuf> = None;
+    let mut extension_id: Option<String> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--data-dir" => {
+                if let Some(value) = args.get(index + 1) {
+                    data_dir = PathBuf::from(value);
+                }
+                index += 2;
+            }
+            "--port" => {
+                if let Some(value) = args.get(index + 1).and_then(|value| value.parse().ok()) {
+                    port = value;
+                }
+                index += 2;
+            }
+            "--download-dir" => {
+                download_dir = args.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--extension-id" => {
+                extension_id = args.get(index + 1).cloned();
+                index += 2;
+            }
+            other => {
+                return Err(EngineError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("Unknown argument: {other}"),
+                ));
+            }
+        }
+    }
+
+    std::fs::create_dir_all(&data_dir).map_err(EngineError::from)?;
+    let download_directory = download_dir.unwrap_or_else(|| data_dir.join("downloads"));
+    std::fs::create_dir_all(&download_directory).map_err(EngineError::from)?;
+    let db = Database::open(data_dir.join("moth.db")).map_err(db_error)?;
+    migrate(&db).map_err(db_error)?;
+
+    let engine = DownloadEngine::new(
+        db,
+        TransferSettings {
+            download_directory,
+            ..TransferSettings::default()
+        },
+        HttpClient::new()?,
+    )?;
+    let report = engine.start().await?;
+    if report.repaired > 0 {
+        println!("recovered {} download(s)", report.repaired);
+    }
+
+    // The token is persisted beside the database and never printed: a terminal
+    // scrollback is not a safe place for a shared secret.
+    let token_path = data_dir.join("ingest-token");
+    let existing = std::fs::read_to_string(&token_path).unwrap_or_default();
+    let token = ensure_token(existing.trim());
+    std::fs::write(&token_path, &token).map_err(EngineError::from)?;
+
+    let handle = start_ingest_server(IngestConfig {
+        port,
+        token,
+        extension_id,
+        engine: engine.clone(),
+        logs_path: Some(data_dir.join("logs").join("moth.log")),
+        on_port: None,
+    })
+    .await?;
+    println!("moth listening on http://127.0.0.1:{}", handle.port);
+    println!("pairing token: {}", token_path.display());
+    println!("press Ctrl+C to stop");
+
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|error| EngineError::new(ErrorCode::Internal, error.to_string()))?;
+    handle.close().await;
+    engine.shutdown().await;
+    Ok(())
 }
 
 async fn print_events(events: &mut broadcast::Receiver<EngineEvent>) {

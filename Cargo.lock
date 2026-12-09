@@ -763,6 +763,7 @@ dependencies = [
  "moth-core",
  "moth-db",
  "moth-engine",
+ "moth-ingest",
  "moth-net",
  "tokio",
  "tracing",
@@ -809,6 +810,48 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "moth-huggingface"
+version = "0.1.0"
+dependencies = [
+ "moth-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "moth-ingest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "moth-core",
+ "moth-db",
+ "moth-engine",
+ "moth-net",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "moth-media"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "sha2",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

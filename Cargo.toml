@@ -5,6 +5,9 @@ members = [
   "crates/moth-db",
   "crates/moth-net",
   "crates/moth-engine",
+  "crates/moth-ingest",
+  "crates/moth-media",
+  "crates/moth-huggingface",
   "crates/moth-app",
 ]
 
@@ -19,6 +22,7 @@ moth-core = { path = "crates/moth-core" }
 moth-db = { path = "crates/moth-db" }
 moth-net = { path = "crates/moth-net" }
 moth-engine = { path = "crates/moth-engine" }
+moth-ingest = { path = "crates/moth-ingest" }
 
 anyhow = "1"
 axum = "0.8"

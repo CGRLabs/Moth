@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 moth-core = { workspace = true }
 moth-db = { workspace = true }
 moth-engine = { workspace = true }
+moth-ingest = { workspace = true }
 moth-net = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
