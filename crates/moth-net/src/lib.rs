@@ -6,4 +6,7 @@
 
 pub mod http_client;
 
-// Re-exports are added by milestone 1 task C as the real API lands.
+pub use http_client::{
+    BodyStream, CancelToken, ClientOptions, FileRequest, Header, HeaderValue, HttpClient,
+    RangeRequest, RangeResponse, ResponseHeaders, open_file, open_range, probe, probe_range,
+};
