@@ -1,0 +1,17 @@
+[package]
+name = "moth-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth application entry point"
+
+[dependencies]
+anyhow = { workspace = true }
+moth-core = { workspace = true }
+moth-db = { workspace = true }
+moth-engine = { workspace = true }
+moth-net = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

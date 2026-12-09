@@ -1,0 +1,17 @@
+[package]
+name = "moth-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth download task, recovery and queue engine"
+
+[dependencies]
+moth-core = { workspace = true }
+moth-db = { workspace = true }
+moth-net = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

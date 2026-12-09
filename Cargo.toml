@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/moth-core",
+  "crates/moth-db",
+  "crates/moth-net",
+  "crates/moth-engine",
+  "crates/moth-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+moth-core = { path = "crates/moth-core" }
+moth-db = { path = "crates/moth-db" }
+moth-net = { path = "crates/moth-net" }
+moth-engine = { path = "crates/moth-engine" }
+
+anyhow = "1"
+axum = "0.8"
+crc32fast = "1"
+hex = "0.4"
+md-5 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }

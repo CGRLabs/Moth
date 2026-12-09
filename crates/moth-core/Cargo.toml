@@ -1,0 +1,12 @@
+[package]
+name = "moth-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth domain model, errors, chunk planner and rate limiter (no I/O)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
