@@ -1,0 +1,36 @@
+[
+  { "type": "directory", "path": "configs", "oid": "dir-oid" },
+  { "type": "directory", "path": "weights", "oid": "dir-oid-2" },
+  { "type": "file", "path": "README.md", "size": 512, "oid": "git-oid" },
+  { "type": "file", "path": "config.json", "size": 1024, "oid": "git-oid-2" },
+  {
+    "type": "file",
+    "path": "weights/model-00001-of-00002.safetensors",
+    "size": 100,
+    "lfs": {
+      "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 4096
+    }
+  },
+  {
+    "type": "file",
+    "path": "weights/model-00002-of-00002.safetensors",
+    "size": 100,
+    "lfs": {
+      "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 2048
+    }
+  },
+  {
+    "type": "file",
+    "path": "weights/Spark-X2.6-4B-Q8_0.gguf",
+    "size": 8192,
+    "xetHash": "xet-hash-1"
+  },
+  {
+    "type": "file",
+    "path": "data/train.parquet",
+    "size": 7000,
+    "lfs": { "oid": "not-a-sha256", "size": 7000 }
+  }
+]
