@@ -396,6 +396,33 @@ impl DownloadEngine {
         Ok(())
     }
 
+    /// Removes completed rows from the library (files stay on disk).
+    pub fn clear_completed(&self) -> Result<Vec<DownloadId>, EngineError> {
+        let ids: Vec<DownloadId> = {
+            let db = self.lock_db()?;
+            DownloadRepository::new(&db)
+                .list_by_status(&[DownloadStatus::Completed])
+                .map_err(db_error)?
+                .into_iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        {
+            let db = self.lock_db()?;
+            for id in &ids {
+                DownloadRepository::new(&db).remove(id).map_err(db_error)?;
+            }
+        }
+        for id in &ids {
+            let _ = self.inner.events.send(EngineEvent::Removed { id: id.clone() });
+        }
+        self.notify_queue_changed();
+        Ok(ids)
+    }
+
     pub fn set_priority(&self, id: &str, priority: i64) -> Result<Download, EngineError> {
         self.patch(id, &DownloadPatch::new().priority(priority))?;
         self.sort_queue();

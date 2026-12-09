@@ -1,3 +1,4 @@
+import './diagnostics'
 import './bridge'
 // Keeps the old read-only fixture as a fallback when window.moth could not be
 // installed (it no-ops when the bridge is present).

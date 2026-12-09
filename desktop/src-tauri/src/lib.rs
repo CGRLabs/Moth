@@ -415,6 +415,13 @@ async fn dispatch(
     args: Value,
 ) -> Result<Value, Value> {
     match method {
+        // Renderer crashes are invisible inside the webview; forward them to
+        // the terminal so the bridge can be debugged from the dev log.
+        "moth:diagnostic:renderer-error" => {
+            eprintln!("[renderer] {args}");
+            Ok(Value::Null)
+        }
+
         // --- downloads: lifecycle ------------------------------------------
         "moth:download:list" => to_value(&state.engine.get_snapshots().map_err(engine_error)?),
 
@@ -426,7 +433,7 @@ async fn dispatch(
             }
         }
 
-        "moth:download:add" => {
+        "moth:download:add" | "moth:download:stage" => {
             // The renderer may send null for optional map fields; the Rust
             // request type wants an absent field or a real map.
             let mut args = args;
@@ -495,6 +502,25 @@ async fn dispatch(
             let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": [id] }));
             emit_stats(app, &state.engine);
             Ok(json!({ "removed": [id] }))
+        }
+
+        "moth:download:pauseAll" => {
+            state.engine.pause_all();
+            emit_stats(app, &state.engine);
+            to_value(&state.engine.get_snapshots().map_err(engine_error)?)
+        }
+
+        "moth:download:resumeAll" => {
+            state.engine.resume_all();
+            emit_stats(app, &state.engine);
+            to_value(&state.engine.get_snapshots().map_err(engine_error)?)
+        }
+
+        "moth:download:clearCompleted" => {
+            let removed = state.engine.clear_completed().map_err(engine_error)?;
+            let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": removed }));
+            emit_stats(app, &state.engine);
+            Ok(json!({ "removed": removed }))
         }
 
         // --- settings & engine --------------------------------------------
