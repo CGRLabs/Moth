@@ -197,7 +197,7 @@ pub struct Chunk {
 
 /// What the caller asks the engine to download.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AddDownloadRequest {
     pub url: String,
     pub filename: Option<String>,

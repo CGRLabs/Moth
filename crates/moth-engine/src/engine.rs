@@ -475,12 +475,38 @@ impl DownloadEngine {
 
     /// Re-reconciles one download (or the whole library) against the disk.
     /// This is the "Rescan disk" action.
+    ///
+    /// Recovery is async I/O but the SQLite handle is a plain mutex, so the
+    /// work runs on a blocking thread with its own current-thread runtime:
+    /// the guard never crosses an await in *this* future, which keeps the
+    /// returned future `Send` and usable from an async HTTP handler.
     pub async fn rescan(&self, id: Option<&str>) -> Result<RecoveryReport, EngineError> {
-        let db = self.lock_db()?;
-        match id {
-            Some(id) => verify_against_disk(&db, id, RecoveryOptions::default()).await,
-            None => run_recovery(&db, RecoveryOptions::default()).await,
-        }
+        let inner = self.inner.clone();
+        let id = id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    EngineError::new(
+                        ErrorCode::Internal,
+                        format!("Could not start the recovery runtime: {error}"),
+                    )
+                })?;
+            runtime.block_on(async move {
+                let db = inner.db.lock().map_err(|_| {
+                    EngineError::new(ErrorCode::Internal, "Database lock poisoned")
+                })?;
+                match id.as_deref() {
+                    Some(id) => verify_against_disk(&db, id, RecoveryOptions::default()).await,
+                    None => run_recovery(&db, RecoveryOptions::default()).await,
+                }
+            })
+        })
+        .await
+        .map_err(|error| {
+            EngineError::new(ErrorCode::Internal, format!("Recovery task failed: {error}"))
+        })?
     }
 
     // --- internals -----------------------------------------------------------
