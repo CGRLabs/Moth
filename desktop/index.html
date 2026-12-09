@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      No CSP meta tag on purpose: Tauri applies the production CSP from
+      src-tauri/tauri.conf.json, and a meta tag here would break Vite's dev
+      server (React refresh preamble + HMR websocket).
+    -->
+    <title>Moth Download Manager</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

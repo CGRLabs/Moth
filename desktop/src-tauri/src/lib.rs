@@ -1,0 +1,574 @@
+//! Moth desktop shell: Tauri v2 host for the React renderer.
+//!
+//! The renderer talks to exactly one generic command, [`moth_dispatch`], using
+//! the IPC channel names from the original Electron preload contract. Engine
+//! broadcasts are re-emitted as Tauri events with the same `moth:event:*`
+//! names the renderer already subscribes to.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use moth_core::{
+    AddDownloadRequest, Download, EngineError, ErrorCode, TransferSettings,
+};
+use moth_db::schema::migrate;
+use moth_db::{
+    Database, QueuePlanRepository, SettingsRepository,
+};
+use moth_engine::{DownloadEngine, EngineEvent, RecoveryReport};
+use moth_net::HttpClient;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const SETTINGS_KEY: &str = "appSettings";
+
+// Event names mirror src/shared/ipc.ts in the original app.
+const EVENT_DOWNLOAD_UPSERTED: &str = "moth:event:download:upserted";
+const EVENT_DOWNLOAD_REMOVED: &str = "moth:event:download:removed";
+const EVENT_DOWNLOAD_PROGRESS: &str = "moth:event:download:progress";
+const EVENT_DOWNLOAD_FINISHED: &str = "moth:event:download:finished";
+const EVENT_DOWNLOAD_FAILED: &str = "moth:event:download:failed";
+const EVENT_ENGINE_STATS: &str = "moth:event:engine:stats";
+const EVENT_SPEED_HISTORY: &str = "moth:event:speed:history";
+const EVENT_RECOVERY_REPORT: &str = "moth:event:recovery:report";
+const EVENT_QUEUE_PLANS_CHANGED: &str = "moth:event:queuePlans:changed";
+
+pub struct AppState {
+    engine: DownloadEngine,
+    /// Second connection for metadata reads (settings, queue plans) that the
+    /// engine does not expose directly. SQLite WAL supports this safely.
+    db: Mutex<Database>,
+    /// AppSettings JSON as the renderer expects it (camelCase, full shape).
+    settings: Mutex<Value>,
+    startup_recovery: Mutex<Option<RecoveryReport>>,
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let state = tauri::async_runtime::block_on(init_state(&handle))?;
+            app.manage(state);
+            start_event_forwarder(&handle);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![moth_dispatch])
+        .run(tauri::generate_context!())
+        .expect("error while running Moth");
+}
+
+async fn init_state(
+    app: &AppHandle,
+) -> Result<AppState, Box<dyn std::error::Error>> {
+    let data_dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&data_dir)?;
+    let db_path = data_dir.join("moth.db");
+    let db = Database::open(&db_path)?;
+    migrate(&db)?;
+
+    let stored: Option<Value> = SettingsRepository::new(&db).get_json(SETTINGS_KEY)?;
+
+    let fallback_download_dir = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| data_dir.join("downloads"));
+    let download_dir = stored
+        .as_ref()
+        .and_then(|value| value.get("downloadDirectory"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(fallback_download_dir);
+    std::fs::create_dir_all(&download_dir)?;
+
+    let helper_dir = data_dir.join("bin");
+    let defaults = default_settings(&download_dir, &helper_dir);
+    let settings = merge_settings(stored, defaults);
+    let transfer = transfer_settings(&settings, &download_dir);
+
+    let engine = DownloadEngine::new(db, transfer, HttpClient::new()?)?;
+    // The limiter starts unlimited; honour the persisted global cap.
+    let _ = engine.set_global_speed_limit(
+        settings
+            .get("globalSpeedLimit")
+            .and_then(Value::as_u64),
+    );
+    let report = engine.start().await?;
+
+    // Fresh connection for metadata reads.
+    let metadata_db = Database::open(&db_path)?;
+
+    Ok(AppState {
+        engine,
+        db: Mutex::new(metadata_db),
+        settings: Mutex::new(settings),
+        startup_recovery: Mutex::new(Some(report)),
+    })
+}
+
+fn default_settings(download_dir: &Path, helper_dir: &Path) -> Value {
+    json!({
+        "downloadDirectory": download_dir.to_string_lossy(),
+        "categoryFolders": {
+            "video": "Video",
+            "audio": "Music",
+            "document": "Documents",
+            "archive": "Archives",
+            "executable": "Executables",
+            "image": "Images",
+            "installer": "Installers",
+            "other": "Other"
+        },
+        "autoCategorize": true,
+        "globalSpeedLimit": null,
+        "maxConcurrentDownloads": 3,
+        "defaultConnections": 8,
+        "chunkSize": 2_097_152,
+        "maxRetries": 5,
+        "verifyChecksums": true,
+        "autoStartDownloads": true,
+        "minimizeToTray": true,
+        "closeToTray": false,
+        "notificationsEnabled": true,
+        "notifyOnDownloadComplete": true,
+        "theme": "graphite",
+        "accentColor": null,
+        "logLevel": "info",
+        "confirmOnRemove": true,
+        "maxSpeedHistoryPoints": 120,
+        "browserIntegration": true,
+        "huggingFaceIntegration": true,
+        "ingestPort": 24678,
+        "ingestToken": "",
+        "watchDownloadFolder": false,
+        "writeMediaTags": true,
+        "readEmbeddedTags": true,
+        "helperDir": helper_dir.to_string_lossy(),
+        "ytDlpVersion": "2026.08.19",
+        "ffmpegVersion": "7.1"
+    })
+}
+
+/// Stored settings win per key, but every key the renderer expects exists.
+fn merge_settings(stored: Option<Value>, defaults: Value) -> Value {
+    match (stored, defaults) {
+        (Some(Value::Object(stored)), Value::Object(mut base)) => {
+            for (key, value) in stored {
+                base.insert(key, value);
+            }
+            Value::Object(base)
+        }
+        (_, defaults) => defaults,
+    }
+}
+
+fn transfer_settings(settings: &Value, download_dir: &Path) -> TransferSettings {
+    let number = |key: &str| settings.get(key).and_then(Value::as_u64);
+    TransferSettings {
+        download_directory: download_dir.to_path_buf(),
+        auto_categorize: settings
+            .get("autoCategorize")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        category_folders: Default::default(),
+        global_speed_limit: number("globalSpeedLimit"),
+        max_concurrent_downloads: number("maxConcurrentDownloads").unwrap_or(3) as usize,
+        default_connections: number("defaultConnections").unwrap_or(8) as u32,
+        chunk_size: number("chunkSize").unwrap_or(2 * 1024 * 1024),
+        max_retries: number("maxRetries").unwrap_or(5) as u32,
+        verify_checksums: settings
+            .get("verifyChecksums")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    }
+}
+
+// --- events -----------------------------------------------------------------
+
+fn start_event_forwarder(app: &AppHandle) {
+    let app_handle = app.clone();
+    let state = app.state::<AppState>();
+    let engine = state.engine.clone();
+    let startup_recovery = state
+        .startup_recovery
+        .lock()
+        .ok()
+        .and_then(|mut report| report.take());
+
+    // Speed samples for the renderer graph.
+    let speed_app = app.clone();
+    let speed_engine = engine.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut samples: VecDeque<Value> = VecDeque::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let stats = speed_engine.get_stats();
+            samples.push_back(json!({
+                "t": now_ms(),
+                "bytesPerSecond": stats.total_speed
+            }));
+            while samples.len() > 120 {
+                samples.pop_front();
+            }
+            let payload = json!({ "samples": samples.iter().cloned().collect::<Vec<_>>() });
+            let _ = speed_app.emit(EVENT_SPEED_HISTORY, payload);
+        }
+    });
+
+    tauri::async_runtime::spawn(async move {
+        // The renderer subscribes on mount; give it a moment before replaying
+        // the startup recovery summary.
+        if let Some(report) = startup_recovery {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = app_handle.emit(EVENT_RECOVERY_REPORT, recovery_event_json(&report));
+        }
+
+        let mut events = engine.subscribe();
+        loop {
+            match events.recv().await {
+                Ok(event) => forward_engine_event(&app_handle, &engine, event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn forward_engine_event(app: &AppHandle, engine: &DownloadEngine, event: EngineEvent) {
+    match event {
+        EngineEvent::Progress(progress) => {
+            let _ = app.emit(
+                EVENT_DOWNLOAD_PROGRESS,
+                json!({
+                    "id": progress.id,
+                    "downloadedBytes": progress.downloaded_bytes,
+                    "fileSize": progress.file_size,
+                    "speed": progress.speed,
+                    "eta": progress.eta,
+                    "chunksComplete": progress.chunks_complete,
+                    "chunksTotal": progress.chunks_total,
+                    "chunkBitmap": progress.chunk_bitmap,
+                    "activeConnections": progress.active_connections
+                }),
+            );
+            emit_stats(app, engine);
+        }
+        EngineEvent::Status { id, .. } => {
+            if let Ok(Some(snapshot)) = engine.get_snapshot(&id) {
+                emit_download(app, &snapshot.download);
+            }
+            emit_stats(app, engine);
+        }
+        EngineEvent::Finished { id, final_path } => {
+            let snapshot = engine.get_snapshot(&id).ok().flatten();
+            let (filename, size, checksum, duration_ms) = match snapshot {
+                Some(snapshot) => {
+                    let download = snapshot.download;
+                    let duration = match (download.started_at, download.completed_at) {
+                        (Some(started), Some(completed)) => (completed - started).max(0) as u64,
+                        _ => 0,
+                    };
+                    let checksum = download.computed_checksum.map(|value| {
+                        let algorithm = download
+                            .expected_checksum
+                            .map(|spec| serde_json::to_value(spec.algorithm).unwrap_or(Value::Null))
+                            .unwrap_or_else(|| json!("sha256"));
+                        json!({ "algorithm": algorithm, "value": value })
+                    });
+                    (
+                        download.filename,
+                        download.file_size,
+                        checksum,
+                        duration,
+                    )
+                }
+                None => (String::new(), 0, None, 0),
+            };
+            let average_speed = if duration_ms > 0 {
+                size.saturating_mul(1000) / duration_ms
+            } else {
+                0
+            };
+            let _ = app.emit(
+                EVENT_DOWNLOAD_FINISHED,
+                json!({
+                    "id": id,
+                    "filename": filename,
+                    "finalPath": final_path,
+                    "size": size,
+                    "durationMs": duration_ms,
+                    "averageSpeed": average_speed,
+                    "checksum": checksum
+                }),
+            );
+            emit_stats(app, engine);
+        }
+        EngineEvent::Failed { id, code, message } => {
+            let _ = app.emit(
+                EVENT_DOWNLOAD_FAILED,
+                json!({
+                    "id": id,
+                    "code": code.as_str(),
+                    "message": message,
+                    "retryable": matches!(
+                        code,
+                        ErrorCode::Network
+                            | ErrorCode::Timeout
+                            | ErrorCode::HttpServerError
+                            | ErrorCode::HttpTooManyRequests
+                    )
+                }),
+            );
+            emit_stats(app, engine);
+        }
+        EngineEvent::Removed { id } => {
+            let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": [id] }));
+            emit_stats(app, engine);
+        }
+        EngineEvent::QueueChanged => {
+            if let Some(plans) = list_plans(app) {
+                let _ = app.emit(EVENT_QUEUE_PLANS_CHANGED, plans);
+            }
+            emit_stats(app, engine);
+        }
+        EngineEvent::QueuePlansChanged(plans) => {
+            if let Ok(value) = serde_json::to_value(plans) {
+                let _ = app.emit(EVENT_QUEUE_PLANS_CHANGED, value);
+            }
+            emit_stats(app, engine);
+        }
+    }
+}
+
+fn emit_stats(app: &AppHandle, engine: &DownloadEngine) {
+    if let Ok(value) = serde_json::to_value(engine.get_stats()) {
+        let _ = app.emit(EVENT_ENGINE_STATS, value);
+    }
+}
+
+fn emit_download(app: &AppHandle, download: &Download) {
+    if let Ok(value) = serde_json::to_value(download) {
+        let _ = app.emit(EVENT_DOWNLOAD_UPSERTED, value);
+    }
+}
+
+fn list_plans(app: &AppHandle) -> Option<Value> {
+    let state = app.try_state::<AppState>()?;
+    let db = state.db.lock().ok()?;
+    let plans = QueuePlanRepository::new(&db).list().ok()?;
+    serde_json::to_value(plans).ok()
+}
+
+fn recovery_event_json(report: &RecoveryReport) -> Value {
+    json!({
+        "scanned": report.scanned,
+        "repaired": report.repaired,
+        "bytesRecovered": report.bytes_recovered,
+        "durationMs": report.duration_ms,
+        "details": report
+            .details
+            .iter()
+            .map(|detail| json!({
+                "id": detail.id,
+                "action": match detail.action {
+                    moth_engine::recovery::RecoveryActionKind::Resumable => "resumable",
+                    moth_engine::recovery::RecoveryActionKind::Repaired => "repaired",
+                    moth_engine::recovery::RecoveryActionKind::Replanned => "replanned",
+                    moth_engine::recovery::RecoveryActionKind::Reset => "reset",
+                    moth_engine::recovery::RecoveryActionKind::Orphaned => "orphaned",
+                    moth_engine::recovery::RecoveryActionKind::Skipped => "skipped",
+                },
+                "bytes": detail.bytes_kept,
+                "note": detail.note
+            }))
+            .collect::<Vec<_>>()
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// --- generic dispatch -------------------------------------------------------
+
+#[tauri::command]
+async fn moth_dispatch(
+    method: String,
+    args: Option<Value>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, Value> {
+    dispatch(&app, state.inner(), &method, args.unwrap_or(Value::Null)).await
+}
+
+async fn dispatch(
+    app: &AppHandle,
+    state: &AppState,
+    method: &str,
+    args: Value,
+) -> Result<Value, Value> {
+    match method {
+        // --- downloads: lifecycle ------------------------------------------
+        "moth:download:list" => to_value(&state.engine.get_snapshots().map_err(engine_error)?),
+
+        "moth:download:get" => {
+            let id = arg_id(&args)?;
+            match state.engine.get_snapshot(&id).map_err(engine_error)? {
+                Some(snapshot) => to_value(&snapshot),
+                None => Ok(Value::Null),
+            }
+        }
+
+        "moth:download:add" => {
+            // The renderer may send null for optional map fields; the Rust
+            // request type wants an absent field or a real map.
+            let mut args = args;
+            if args.get("headers").is_some_and(Value::is_null) {
+                if let Some(object) = args.as_object_mut() {
+                    object.remove("headers");
+                }
+            }
+            let request: AddDownloadRequest = serde_json::from_value(args).map_err(|error| {
+                invalid_argument(format!("Invalid addDownload request: {error}"))
+            })?;
+            let download = state.engine.add(request).map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            Ok(json!({
+                "id": download.id,
+                "filename": download.filename,
+                "fileSize": download.file_size,
+                "acceptRanges": download.accept_ranges
+            }))
+        }
+
+        "moth:download:pause" => {
+            let id = arg_id(&args)?;
+            let download = state.engine.pause(&id).map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            to_value(&download)
+        }
+
+        "moth:download:resume" => {
+            let id = arg_id(&args)?;
+            let download = state.engine.resume(&id).map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            to_value(&download)
+        }
+
+        "moth:download:cancel" => {
+            let id = arg_id(&args)?;
+            let download = state.engine.cancel(&id).map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            to_value(&download)
+        }
+
+        "moth:download:retry" => {
+            let id = arg_id(&args)?;
+            let download = state.engine.retry(&id).map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            to_value(&download)
+        }
+
+        "moth:download:remove" => {
+            let id = arg_id(&args)?;
+            let delete_file = args
+                .get("deleteFile")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state
+                .engine
+                .remove(&id, delete_file)
+                .await
+                .map_err(engine_error)?;
+            let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": [id] }));
+            emit_stats(app, &state.engine);
+            Ok(json!({ "removed": [id] }))
+        }
+
+        // --- settings & engine --------------------------------------------
+        "moth:settings:get" => state
+            .settings
+            .lock()
+            .map(|settings| settings.clone())
+            .map_err(|_| internal("Settings lock poisoned")),
+
+        "moth:engine:stats" => to_value(&state.engine.get_stats()),
+
+        "moth:queuePlan:list" => {
+            let plans = {
+                let db = state.db.lock().map_err(|_| internal("Database lock poisoned"))?;
+                QueuePlanRepository::new(&db).list().map_err(db_error)?
+            };
+            to_value(&plans)
+        }
+
+        "moth:engine:recover" => {
+            let report = state.engine.rescan(None).await.map_err(engine_error)?;
+            let payload = recovery_event_json(&report);
+            let _ = app.emit(EVENT_RECOVERY_REPORT, payload.clone());
+            Ok(payload)
+        }
+
+        _ => Err(not_implemented()),
+    }
+}
+
+fn arg_id(args: &Value) -> Result<String, Value> {
+    args.get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_argument("Missing or invalid argument: id"))
+}
+
+fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, Value> {
+    serde_json::to_value(value).map_err(|error| internal(error.to_string()))
+}
+
+fn engine_error(error: EngineError) -> Value {
+    json!({
+        "code": error.code.as_str(),
+        "message": error.message,
+        "retryable": error.retryable,
+        "httpStatus": error.http_status
+    })
+}
+
+fn db_error(error: moth_db::DbError) -> Value {
+    internal(error.to_string())
+}
+
+fn invalid_argument(message: impl Into<String>) -> Value {
+    json!({
+        "code": "PRECONDITION_FAILED",
+        "message": message.into(),
+        "retryable": false
+    })
+}
+
+fn internal(message: impl Into<String>) -> Value {
+    json!({
+        "code": "INTERNAL",
+        "message": message.into(),
+        "retryable": false
+    })
+}
+
+fn not_implemented() -> Value {
+    json!({
+        "code": "PRECONDITION_FAILED",
+        "message": "Not implemented in the Rust rewrite yet",
+        "retryable": false
+    })
+}
