@@ -1,6 +1,6 @@
 # Status
 
-Updated: M2 started - transfer engine and headless CLI are working end to end.
+Updated: M2 complete - transfer engine, queue engine and headless CLI are working.
 
 ## Milestones
 
@@ -8,37 +8,35 @@ Updated: M2 started - transfer engine and headless CLI are working end to end.
 |---|---|
 | M0 skeleton and contracts | done |
 | M1 foundation crates | done |
-| M2 transfer engine + headless CLI | in progress - task/recovery/CLI done, queue engine next |
+| M2 transfer engine + queue + CLI | done |
 | M3 feature parity modules | not started |
 | M4 UI shell (Tauri + renderer) | not started |
 | M5 packaging and legacy data import | not started |
 
-## M2 workstreams
+## What exists
 
-| Task | Owner | State | Notes |
-|---|---|---|---|
-| Download task | lead | done | probe/plan/workers/checkpoint/complete/finalise; 4 integration tests |
-| Sparse writer | lead | done | positional writes, cursors, fsync; 8 tests |
-| Checksums | lead | done | fast/md5/sha1/sha256/sha512; 5 tests |
-| Crash recovery | subagent | done | 9 tests against real DB + files |
-| Headless CLI | lead | done | `moth download <url> --output <file>` resumes by URL |
-| Queue engine | lead | next | concurrency, lifecycle, settings, scheduler |
-| Ingest server + agent API | queued | | after the queue engine |
+- `moth-core`: domain types, errors, planner, GCRA rate limiter, backoff, byte
+  helpers, If-Range selection. 119 tests.
+- `moth-db`: SQLite driver (WAL + synchronous=FULL), schema v1 with forward-only
+  migrations, repositories for downloads/chunks/settings/queue plans/media. 40 tests.
+- `moth-net`: probe, open_range, open_file on reqwest with range validation,
+  If-Range, manual redirects and cross-origin credential stripping. 32 tests.
+- `moth-engine`:
+  - sparse positional writer and checksums,
+  - crash recovery reconciled against the disk,
+  - download task with the fsync-before-commit barrier,
+  - queue engine: concurrency slots, pause/resume/cancel/retry, priorities,
+    events, stats, graceful shutdown.
+  - 29 tests, including real local-server transfers, resume, and concurrency.
+- `moth-app`: headless `moth download <url> --output <file>` CLI. A hard-killed
+  32 MiB transfer resumed and produced a byte-identical SHA-256 output.
 
-## Proof of the durability promise
-
-A 32 MiB local transfer was hard-killed mid-run, then resumed with the same
-command. The finished file matched the source SHA-256 exactly and no
-`.mothpart` remained. The task's own integration tests also cover
-range/no-range servers, a checksum mismatch that never promotes the file, and a
-resume that does not re-request verified chunks.
-
-## Validation
-
-`cargo test --workspace`: 218 tests passing (119 core, 40 db, 26 engine, 2+30 net, 1 doctest).
+`cargo test --workspace`: 221 tests passing.
 
 ## Open items
 
+- The CLI drives `DownloadTask` directly; switching it to `DownloadEngine` is a
+  small cleanup once the ingest path exists.
 - `QueuePlan` types should move from `moth-db` to `moth-core`.
 - Full categorizer parity (the transfer core has a simplified extension map).
 - `EngineError` has no structured context field; `Retry-After` is a message hint.
@@ -47,7 +45,6 @@ resume that does not re-request verified chunks.
 
 ## Next actions
 
-1. Queue engine: concurrency slots, pause/resume/cancel/retry, settings store, event bus.
-2. Ingest loopback server + agent API (port from `src/main/ingest/server.ts`).
-3. M3 modules: media pipeline and tags, torrent engine, Hugging Face, queue plans.
-4. M4: Tauri shell hosting the existing renderer; compare against `docs/baseline/`.
+1. Ingest loopback server + agent API (port of `src/main/ingest/server.ts`).
+2. M3 modules: media pipeline and tags, torrent engine, Hugging Face, queue plans.
+3. M4: Tauri shell hosting the existing renderer; compare against `docs/baseline/`.
