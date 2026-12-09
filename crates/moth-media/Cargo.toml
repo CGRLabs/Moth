@@ -1,0 +1,14 @@
+[package]
+name = "moth-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth media metadata: tags, artwork and format detection"
+
+[dependencies]
+base64 = "0.22"
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
