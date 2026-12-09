@@ -6,4 +6,5 @@ pub mod recovery;
 pub mod task;
 pub mod writer;
 
-// Re-exports are added by milestone 2 as the real types land.
+pub use recovery::{run_recovery, verify_against_disk, RecoveryOptions, RecoveryReport, VerifyMode};
+pub use task::{DownloadTask, TaskContext, TaskEvent, TaskProgress};
