@@ -1,6 +1,6 @@
 # Status
 
-Updated: M2 complete - transfer engine, queue engine and headless CLI are working.
+Updated: M3 in progress - media, Hugging Face and the ingest API landed; loopback agent API serving.
 
 ## Milestones
 
@@ -9,42 +9,51 @@ Updated: M2 complete - transfer engine, queue engine and headless CLI are workin
 | M0 skeleton and contracts | done |
 | M1 foundation crates | done |
 | M2 transfer engine + queue + CLI | done |
-| M3 feature parity modules | not started |
+| M3 feature parity modules | in progress |
 | M4 UI shell (Tauri + renderer) | not started |
 | M5 packaging and legacy data import | not started |
 
-## What exists
+## Crates
 
-- `moth-core`: domain types, errors, planner, GCRA rate limiter, backoff, byte
-  helpers, If-Range selection. 119 tests.
-- `moth-db`: SQLite driver (WAL + synchronous=FULL), schema v1 with forward-only
-  migrations, repositories for downloads/chunks/settings/queue plans/media. 40 tests.
-- `moth-net`: probe, open_range, open_file on reqwest with range validation,
-  If-Range, manual redirects and cross-origin credential stripping. 32 tests.
-- `moth-engine`:
-  - sparse positional writer and checksums,
-  - crash recovery reconciled against the disk,
-  - download task with the fsync-before-commit barrier,
-  - queue engine: concurrency slots, pause/resume/cancel/retry, priorities,
-    events, stats, graceful shutdown.
-  - 29 tests, including real local-server transfers, resume, and concurrency.
-- `moth-app`: headless `moth download <url> --output <file>` CLI. A hard-killed
-  32 MiB transfer resumed and produced a byte-identical SHA-256 output.
+| Crate | State | Tests |
+|---|---|---|
+| moth-core | domain types, planner, rate limiter, backoff | 119 |
+| moth-db | SQLite driver, schema, repositories | 40 |
+| moth-net | probe / range / file HTTP transport | 32 |
+| moth-engine | writer, checksums, recovery, task, queue engine | 29 |
+| moth-ingest | loopback ingest + `/api/v1` agent API | 20 |
+| moth-media | ID3 / MP4 / FLAC / Ogg tags, artwork | 67 |
+| moth-huggingface | URL parsing, tree inspection, batch requests | 36 |
+| moth-app | `moth download`, `moth serve` | build |
 
-`cargo test --workspace`: 221 tests passing.
+`cargo test --workspace`: 344 tests passing.
+
+## Proven end to end
+
+- Hard-killed 32 MiB transfer resumed to a byte-identical SHA-256 output.
+- `moth serve` binds loopback, persists its pairing token, and the agent API
+  (status, add, list, 401 on a bad token) works against the real engine.
+- GUI parity baseline captured in `docs/baseline/` (queue, Flow, Hugging Face
+  landing + inspected repo, plans, files).
+
+## M3 remaining
+
+- Torrent engine (native Rust; choose and record the crate).
+- Queue plans (window/focus) + scheduler.
+- MediaService: merge tags with `moth_db::MediaRepository`, artwork protocol,
+  write-after-download hook.
+- Hugging Face auth token storage and engine auth hook.
+- Extension-facing ingest media routing (resolver/yt-dlp not ported yet).
+
+## M4 next
+
+- Tauri shell hosting the existing React renderer, Rust commands/events for
+  every IPC channel, compared view by view against `docs/baseline/`.
 
 ## Open items
 
-- The CLI drives `DownloadTask` directly; switching it to `DownloadEngine` is a
-  small cleanup once the ingest path exists.
 - `QueuePlan` types should move from `moth-db` to `moth-core`.
 - Full categorizer parity (the transfer core has a simplified extension map).
 - `EngineError` has no structured context field; `Retry-After` is a message hint.
 - Activity events are not emitted (no ActivityRepository yet).
 - Torrent exclusion in recovery is a TODO until the torrent engine lands.
-
-## Next actions
-
-1. Ingest loopback server + agent API (port of `src/main/ingest/server.ts`).
-2. M3 modules: media pipeline and tags, torrent engine, Hugging Face, queue plans.
-3. M4: Tauri shell hosting the existing renderer; compare against `docs/baseline/`.
