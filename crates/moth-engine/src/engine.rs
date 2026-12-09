@@ -25,7 +25,7 @@ use moth_net::{CancelToken, HttpClient};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
-use crate::recovery::{run_recovery, RecoveryOptions, RecoveryReport};
+use crate::recovery::{run_recovery, verify_against_disk, RecoveryOptions, RecoveryReport};
 use crate::task::{filename_from_url, DownloadTask, TaskContext, TaskEvent, TaskProgress};
 
 /// Events the UI or an agent observes.
@@ -471,6 +471,16 @@ impl DownloadEngine {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         self.running().is_empty() && self.queue().is_empty()
+    }
+
+    /// Re-reconciles one download (or the whole library) against the disk.
+    /// This is the "Rescan disk" action.
+    pub async fn rescan(&self, id: Option<&str>) -> Result<RecoveryReport, EngineError> {
+        let db = self.lock_db()?;
+        match id {
+            Some(id) => verify_against_disk(&db, id, RecoveryOptions::default()).await,
+            None => run_recovery(&db, RecoveryOptions::default()).await,
+        }
     }
 
     // --- internals -----------------------------------------------------------

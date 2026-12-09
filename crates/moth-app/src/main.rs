@@ -7,23 +7,20 @@
 //!
 //! State lives in `<data-dir>/moth.db` (default `./.moth`), so running the
 //! same command again resumes the interrupted transfer instead of starting
-//! over.
+//! over. It drives the same `DownloadEngine` the desktop app will use.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use moth_core::rate_limiter::CompositeRateLimiter;
 use moth_core::{
-    ChecksumAlgorithm, ChecksumSpec, Download, DownloadCategory, DownloadStatus, EngineError,
-    ErrorCode, TransferSettings,
+    AddDownloadRequest, ChecksumAlgorithm, DownloadStatus, EngineError, ErrorCode,
+    TransferSettings,
 };
 use moth_db::schema::migrate;
-use moth_db::{Database, DownloadPatch, DownloadRepository};
-use moth_engine::{DownloadTask, TaskContext, TaskEvent};
-use moth_net::{CancelToken, HttpClient};
-use tokio::sync::mpsc;
-use uuid::Uuid;
+use moth_db::Database;
+use moth_engine::{DownloadEngine, EngineEvent};
+use moth_net::HttpClient;
+use tokio::sync::broadcast;
 
 #[tokio::main]
 async fn main() {
@@ -118,139 +115,120 @@ async fn download(args: &[String]) -> Result<(), EngineError> {
     let db = Database::open(data_dir.join("moth.db")).map_err(db_error)?;
     migrate(&db).map_err(db_error)?;
 
-    // Reuse an unfinished row for the same URL so a second invocation resumes
-    // the existing chunk map instead of planning a new transfer.
-    let existing = {
-        let repo = DownloadRepository::new(&db);
-        repo.list()
-            .map_err(db_error)?
-            .into_iter()
-            .find(|row| {
-                row.url == url
-                    && row.status != DownloadStatus::Completed
-                    && row.status != DownloadStatus::Canceled
-            })
+    let settings = TransferSettings {
+        download_directory: parent,
+        auto_categorize: false,
+        ..TransferSettings::default()
     };
+    let engine = DownloadEngine::new(db, settings, HttpClient::new()?)?;
 
-    let download = match existing {
-        Some(mut row) => {
-            row.status = DownloadStatus::Queued;
-            DownloadRepository::new(&db)
-                .update(
-                    &row.id,
-                    &DownloadPatch::new()
-                        .status(DownloadStatus::Queued)
-                        .error(None, None),
-                )
-                .map_err(db_error)?;
-            row
+    // Resuming the row for this URL keeps its verified chunk map.
+    let existing = engine
+        .get_snapshots()?
+        .into_iter()
+        .find(|row| {
+            row.download.url == url
+                && row.download.status != DownloadStatus::Completed
+                && row.download.status != DownloadStatus::Canceled
+        })
+        .map(|row| row.download.id);
+
+    let id = match existing {
+        Some(id) => {
+            engine.resume(&id)?;
+            id
         }
         None => {
-            let now = now_ms();
-            let row = Download {
-                id: Uuid::new_v4().to_string(),
-                url,
-                final_url: None,
-                filename,
-                temp_path: String::new(),
-                final_path: None,
-                file_size: 0,
-                accept_ranges: true,
-                etag: None,
-                last_modified: None,
-                content_type: None,
-                category: DownloadCategory::Other,
-                status: DownloadStatus::Queued,
-                downloaded_bytes: 0,
-                expected_checksum: sha256.map(|value| ChecksumSpec {
-                    algorithm: ChecksumAlgorithm::Sha256,
-                    value,
-                }),
-                computed_checksum: None,
-                priority: 0,
-                retry_count: 0,
-                max_retries: 5,
-                error_code: None,
-                error_message: None,
-                speed_limit: None,
-                upload_speed_limit: None,
-                torrent_files: None,
-                quota_bytes: None,
-                scheduled_start_at: None,
-                connections,
-                headers: BTreeMap::new(),
-                created_at: now,
-                updated_at: now,
-                started_at: None,
-                completed_at: None,
-            };
-            DownloadRepository::new(&db).insert(&row).map_err(db_error)?;
-            row
+            let algorithm = sha256.as_ref().map(|_| ChecksumAlgorithm::Sha256);
+            engine
+                .add(AddDownloadRequest {
+                    url,
+                    filename: Some(filename),
+                    connections,
+                    expected_checksum: sha256,
+                    checksum_algorithm: algorithm,
+                    ..AddDownloadRequest::default()
+                })?
+                .id
         }
     };
 
-    let (emit, mut events) = mpsc::unbounded_channel();
-    let context = TaskContext {
-        db: Arc::new(Mutex::new(db)),
-        settings: TransferSettings {
-            download_directory: parent,
-            auto_categorize: false,
-            ..TransferSettings::default()
-        },
-        rate_limiter: Arc::new(Mutex::new(CompositeRateLimiter::new(0.0))),
-        http: Arc::new(HttpClient::new()?),
-        cancel: CancelToken::new(),
-        emit,
-        auth_headers: None,
-    };
+    let mut events = engine.subscribe();
+    let printer = tokio::spawn(async move { print_events(&mut events).await });
+    let idle = engine.wait_until_idle(Duration::from_secs(24 * 60 * 60)).await;
+    printer.abort();
 
-    let printer = tokio::spawn(async move {
-        let mut last_line = String::new();
-        while let Some(event) = events.recv().await {
-            match event {
-                TaskEvent::Progress(progress) => {
-                    let percent = if progress.file_size > 0 {
-                        progress.downloaded_bytes as f64 / progress.file_size as f64 * 100.0
-                    } else {
-                        0.0
-                    };
-                    let line = format!(
-                        "{percent:5.1}%  {:>9}  {:>8}  chunks {}/{}",
-                        format_bytes(progress.downloaded_bytes),
-                        format_rate(progress.speed),
-                        progress.chunks_complete,
-                        progress.chunks_total
-                    );
-                    if line != last_line {
-                        print!("\r{line}");
-                        // Flush so the carriage return actually redraws.
-                        use std::io::Write;
-                        let _ = std::io::stdout().flush();
-                        last_line = line;
-                    }
-                }
-                TaskEvent::Status { status, .. } => {
-                    if status == DownloadStatus::Verifying {
-                        println!("\nverifying…");
-                    }
-                }
-                TaskEvent::Finished { final_path, size, .. } => {
-                    println!("\r100.0%  {:>9}  done", format_bytes(size));
-                    println!("saved {final_path}");
-                }
-                TaskEvent::Failed { error, .. } => {
-                    println!("\rfailed: {error}");
-                }
-                TaskEvent::Removed { .. } => {}
+    let snapshot = engine.get_snapshot(&id)?;
+    engine.shutdown().await;
+    let Some(snapshot) = snapshot else {
+        return Err(EngineError::new(ErrorCode::Internal, "Download disappeared from the engine"));
+    };
+    match snapshot.download.status {
+        DownloadStatus::Completed => {
+            println!("\r100.0%  done");
+            if let Some(path) = snapshot.download.final_path {
+                println!("saved {path}");
             }
+            Ok(())
         }
-    });
+        DownloadStatus::Failed => Err(EngineError::new(
+            snapshot
+                .download
+                .error_code
+                .unwrap_or(ErrorCode::Internal),
+            snapshot
+                .download
+                .error_message
+                .unwrap_or_else(|| "Download failed".to_string()),
+        )),
+        status if !idle => Err(EngineError::new(
+            ErrorCode::Timeout,
+            format!("Download is still {status:?} after waiting"),
+        )),
+        status => Err(EngineError::new(
+            ErrorCode::PreconditionFailed,
+            format!("Download stopped with status {status:?}"),
+        )),
+    }
+}
 
-    let mut task = DownloadTask::new(context, download);
-    let result = task.run().await;
-    drop(task);
-    let _ = printer.await;
-    result
+async fn print_events(events: &mut broadcast::Receiver<EngineEvent>) {
+    let mut last_line = String::new();
+    let mut announced_verifying = std::collections::HashSet::new();
+    loop {
+        match events.recv().await {
+            Ok(EngineEvent::Progress(progress)) => {
+                let percent = if progress.file_size > 0 {
+                    progress.downloaded_bytes as f64 / progress.file_size as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let line = format!(
+                    "{percent:5.1}%  {:>9}  {:>8}  chunks {}/{}",
+                    format_bytes(progress.downloaded_bytes),
+                    format_rate(progress.speed),
+                    progress.chunks_complete,
+                    progress.chunks_total
+                );
+                if line != last_line {
+                    print!("\r{line}");
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    last_line = line;
+                }
+            }
+            Ok(EngineEvent::Status { id, status }) if status == DownloadStatus::Verifying => {
+                if announced_verifying.insert(id) {
+                    println!("\nverifying…");
+                }
+            }
+            Ok(EngineEvent::Failed { message, .. }) => println!("\rfailed: {message}"),
+            Ok(_) => {}
+            // A slow consumer may lag; snapshots are the source of truth.
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -276,11 +254,4 @@ fn format_rate(bytes_per_second: u64) -> String {
 
 fn db_error(error: moth_db::DbError) -> EngineError {
     EngineError::new(ErrorCode::Internal, error.to_string())
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
