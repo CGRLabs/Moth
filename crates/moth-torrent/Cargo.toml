@@ -1,0 +1,21 @@
+[package]
+name = "moth-torrent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth BitTorrent engine"
+
+[dependencies]
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+moth-core = { workspace = true }
+moth-net = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+sha1 = { workspace = true }
+tempfile = "3"

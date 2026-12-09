@@ -8,6 +8,7 @@ members = [
   "crates/moth-ingest",
   "crates/moth-media",
   "crates/moth-huggingface",
+  "crates/moth-torrent",
   "crates/moth-app",
 ]
 
