@@ -10,8 +10,13 @@ description = "Moth download task, recovery and queue engine"
 moth-core = { workspace = true }
 moth-db = { workspace = true }
 moth-net = { workspace = true }
+crc32fast = { workspace = true }
+hex = { workspace = true }
+md-5 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
