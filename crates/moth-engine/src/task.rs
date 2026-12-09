@@ -242,7 +242,7 @@ impl DownloadTask {
             self.transfer().await?;
             if self.is_complete() {
                 self.finalise().await?;
-            } else if self.paused || self.quota_reached {
+            } else if self.paused || self.quota_reached || self.ctx.cancel.is_cancelled() {
                 self.set_status(
                     DownloadStatus::Paused,
                     self.quota_reached.then_some(
