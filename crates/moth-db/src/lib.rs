@@ -1,7 +1,16 @@
 //! SQLite persistence. Every SQL statement in the app lives under this crate.
 
 pub mod driver;
+pub mod media_repository;
 pub mod repositories;
 pub mod schema;
 
-// Re-exports are added by milestone 1 task B as the real types land.
+pub use driver::{Database, DatabaseOptions, DbError, DbResult, SyncMode};
+pub use media_repository::{
+    MediaFormat, MediaMetadata, MediaMetadataSource, MediaRepository,
+};
+pub use repositories::{
+    ChunkProgressUpdate, ChunkRepository, ChunkStats, DownloadPatch, DownloadRepository,
+    QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanRepository, QueuePlanStatus,
+    QueuePlanStrategy, SettingsRepository,
+};
