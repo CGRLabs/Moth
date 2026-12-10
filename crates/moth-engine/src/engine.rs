@@ -11,6 +11,7 @@
 //! speed, and pumps the queue when a slot frees up.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,10 @@ use moth_core::{
 use moth_db::{Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
 use moth_net::{CancelToken, HttpClient};
 use moth_torrent::{TorrentEngine, TorrentHandle};
+use moth_video::{
+    EnsureHelpersOptions, HttpHelperSource, MediaSubtitleTrack, ProcessDownloadRunner,
+    StdProcessRunner,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
@@ -34,6 +39,10 @@ use crate::task::{
 };
 use crate::torrent_task::{
     torrent_download_dir, torrent_metainfo_path, TorrentContext, TorrentControl,
+};
+use crate::video_task::{
+    clear_video_work_directory, resolve_media_page, route_task_source, MediaPageResolution,
+    MediaRequestOptions, TaskRoute, VideoContext, VideoControl, VideoTask,
 };
 
 /// Events the UI or an agent observes.
@@ -53,6 +62,8 @@ struct RunningTask {
     handle: tokio::task::JoinHandle<()>,
     /// Present when the task is a BitTorrent transfer.
     torrent: Option<TorrentControl>,
+    /// Present when the task is a media transfer.
+    video: Option<VideoControl>,
 }
 
 /// Queue constraints derived from persisted plans for one pump decision.
@@ -62,6 +73,15 @@ struct PlanContext {
     reserved: HashSet<DownloadId>,
     /// Running focus plan: only these downloads may start.
     focus: Option<HashSet<DownloadId>>,
+}
+
+/// What the engine remembers about a media row between task runs.
+#[derive(Clone)]
+struct PendingMedia {
+    request: MediaRequestOptions,
+    /// Set once the page resolved to a direct stream; a resume must not
+    /// re-resolve the already-direct URL.
+    resolution: Option<MediaPageResolution>,
 }
 
 struct EngineInner {
@@ -86,6 +106,11 @@ struct EngineInner {
     /// Torrent handles stopped by a pause or failure. Kept until the download
     /// is removed (or resumed), so their file handles can be released.
     parked: Arc<StdMutex<HashMap<DownloadId, TorrentHandle>>>,
+    /// Media choices for rows added through `add_media`, kept until the row
+    /// completes or is removed so a resume/retry reuses them.
+    media_requests: StdMutex<HashMap<DownloadId, PendingMedia>>,
+    /// yt-dlp/FFmpeg helper configuration; set by the desktop shell.
+    video_options: StdMutex<Option<EnsureHelpersOptions>>,
 }
 
 /// Handle to the running engine. Cloneable; all clones share one engine.
@@ -121,6 +146,8 @@ impl DownloadEngine {
             shutting_down: AtomicBool::new(false),
             torrent: Arc::new(AsyncMutex::new(None)),
             parked: Arc::new(StdMutex::new(HashMap::new())),
+            media_requests: StdMutex::new(HashMap::new()),
+            video_options: StdMutex::new(None),
         });
 
         // Forward task events to subscribers and keep live counters current.
@@ -201,7 +228,39 @@ impl DownloadEngine {
 
     /// Adds a download and queues it.
     pub fn add(&self, request: AddDownloadRequest) -> Result<Download, EngineError> {
+        self.insert_download(request, None)
+    }
+
+    /// Adds a media-page request and queues it.
+    ///
+    /// `options` carries what the Rust `AddDownloadRequest` does not: format,
+    /// quality, audio format and subtitle languages. YouTube pages are owned
+    /// by the yt-dlp task; other pages are resolved to a direct stream before
+    /// the ordinary HTTP transfer starts.
+    pub fn add_media(
+        &self,
+        request: AddDownloadRequest,
+        options: MediaRequestOptions,
+    ) -> Result<Download, EngineError> {
+        self.insert_download(request, Some(options))
+    }
+
+    /// Configures where the yt-dlp/FFmpeg helpers live and which versions are
+    /// pinned. The desktop shell calls this once at startup; without it a
+    /// YouTube or media-page task fails with a clear precondition error.
+    pub fn set_video_options(&self, options: EnsureHelpersOptions) {
+        if let Ok(mut slot) = self.inner.video_options.lock() {
+            *slot = Some(options);
+        }
+    }
+
+    fn insert_download(
+        &self,
+        request: AddDownloadRequest,
+        media: Option<MediaRequestOptions>,
+    ) -> Result<Download, EngineError> {
         validate_url(&request.url)?;
+        let requested_filename = request.filename.clone();
         let torrent = moth_core::torrent::is_torrent_source(&request.url);
         let filename = request
             .filename
@@ -269,6 +328,20 @@ impl DownloadEngine {
             let db = self.lock_db()?;
             DownloadRepository::new(&db).insert(&download).map_err(db_error)?;
         }
+        if let Some(mut media) = media {
+            if media.requested_filename.is_none() {
+                media.requested_filename = requested_filename;
+            }
+            if let Ok(mut pending) = self.inner.media_requests.lock() {
+                pending.insert(
+                    id.clone(),
+                    PendingMedia {
+                        request: media,
+                        resolution: None,
+                    },
+                );
+            }
+        }
         self.enqueue(&id)?;
         self.pump();
         Ok(download)
@@ -279,6 +352,9 @@ impl DownloadEngine {
         if let Some(running) = self.running().get(id) {
             if let Some(torrent) = &running.torrent {
                 torrent.pause();
+            }
+            if let Some(video) = &running.video {
+                video.pause();
             }
             running.cancel.cancel();
         } else {
@@ -314,6 +390,9 @@ impl DownloadEngine {
         if let Some(running) = self.running().get(id) {
             if let Some(torrent) = &running.torrent {
                 torrent.cancel(false);
+            }
+            if let Some(video) = &running.video {
+                video.cancel();
             }
             running.cancel.cancel();
         }
@@ -351,10 +430,16 @@ impl DownloadEngine {
             if let Some(torrent) = &running.torrent {
                 torrent.cancel(delete_files);
             }
+            if let Some(video) = &running.video {
+                video.cancel();
+            }
             running.cancel.cancel();
             let _ = running.handle.await;
         }
         self.dequeue(id);
+        if let Ok(mut pending) = self.inner.media_requests.lock() {
+            pending.remove(id);
+        }
         let download = self.require_download(id)?;
         let parked = self
             .inner
@@ -383,6 +468,9 @@ impl DownloadEngine {
                     }
                 }
             }
+            if let Err(error) = clear_video_work_directory(&download.temp_path).await {
+                warn!(id, %error, "Could not delete the media work directory");
+            }
         }
         if moth_core::torrent::is_torrent_source(&download.url) {
             let path = torrent_metainfo_path(&self.settings(), id);
@@ -404,14 +492,17 @@ impl DownloadEngine {
     }
 
     pub fn pause_all(&self) {
-        let running: Vec<(CancelToken, Option<TorrentControl>)> = self
+        let running: Vec<(CancelToken, Option<TorrentControl>, Option<VideoControl>)> = self
             .running()
             .values()
-            .map(|task| (task.cancel.clone(), task.torrent.clone()))
+            .map(|task| (task.cancel.clone(), task.torrent.clone(), task.video.clone()))
             .collect();
-        for (cancel, torrent) in running {
+        for (cancel, torrent, video) in running {
             if let Some(torrent) = torrent {
                 torrent.pause();
+            }
+            if let Some(video) = video {
+                video.pause();
             }
             cancel.cancel();
         }
@@ -1231,8 +1322,23 @@ impl DownloadEngine {
     fn spawn_task(&self, download: Download) {
         let id = download.id.clone();
         let cancel = CancelToken::new();
-        let torrent = moth_core::torrent::is_torrent_source(&download.url)
-            .then(TorrentControl::new);
+        let media = self
+            .inner
+            .media_requests
+            .lock()
+            .ok()
+            .and_then(|pending| pending.get(&id).cloned());
+        let media_request = media.as_ref().map(|pending| pending.request.clone());
+        let saved_resolution = media.as_ref().and_then(|pending| pending.resolution.clone());
+        let route = route_task_source(&download.url, media_request.is_some());
+        let torrent = (route == TaskRoute::Torrent).then(TorrentControl::new);
+        let video = (route == TaskRoute::Video).then(VideoControl::new);
+        let video_options = self
+            .inner
+            .video_options
+            .lock()
+            .ok()
+            .and_then(|options| options.clone());
         let engine = self.clone();
         let task_id = id.clone();
         let settings = self.settings();
@@ -1243,36 +1349,135 @@ impl DownloadEngine {
         let torrent_engine = self.inner.torrent.clone();
         let parked = self.inner.parked.clone();
         let cancel_task = cancel.clone();
-        let control = torrent.clone();
+        let torrent_control = torrent.clone();
+        let video_control = video.clone();
         let handle = tokio::spawn(async move {
-            let result = if let Some(control) = control {
-                let ctx = TorrentContext {
-                    db,
-                    settings,
-                    http,
-                    engine: torrent_engine,
-                    parked,
-                    cancel: cancel_task,
-                    emit,
-                    control,
-                };
-                let mut task = crate::torrent_task::TorrentTask::new(ctx, download);
-                task.run().await
-            } else {
-                let ctx = TaskContext {
-                    db,
-                    settings,
-                    rate_limiter: limiter,
-                    http,
-                    cancel: cancel_task,
-                    emit,
-                    auth_headers: None,
-                };
-                let mut task = DownloadTask::new(ctx, download);
-                task.run().await
+            let result = match route {
+                TaskRoute::Torrent => {
+                    let ctx = TorrentContext {
+                        db,
+                        settings,
+                        http,
+                        engine: torrent_engine,
+                        parked,
+                        cancel: cancel_task,
+                        emit,
+                        control: torrent_control.expect("torrent control"),
+                    };
+                    let mut task = crate::torrent_task::TorrentTask::new(ctx, download);
+                    task.run().await
+                }
+                TaskRoute::Video => match (video_options, HttpHelperSource::new()) {
+                    (Some(helper_options), Ok(helper_source)) => {
+                        let ctx = VideoContext {
+                            db,
+                            settings,
+                            cancel: cancel_task,
+                            control: video_control.expect("video control"),
+                            emit,
+                            process: StdProcessRunner::new(),
+                            download_runner: ProcessDownloadRunner::new(StdProcessRunner::new()),
+                            helper_source,
+                            helper_options,
+                            request: media_request.unwrap_or_default(),
+                        };
+                        let mut task = VideoTask::new(ctx, download);
+                        task.run().await
+                    }
+                    (None, _) => Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        "Media support is not configured; the shell must call DownloadEngine::set_video_options",
+                    )),
+                    (_, Err(error)) => Err(error),
+                },
+                TaskRoute::MediaPage => match (media_request, video_options, HttpHelperSource::new()) {
+                    (Some(request), Some(helper_options), Ok(helper_source)) => {
+                        let resolved = match saved_resolution {
+                            Some(resolved) => Ok(resolved),
+                            None => {
+                                let process = StdProcessRunner::new();
+                                resolve_media_page(
+                                    &process,
+                                    &helper_source,
+                                    &helper_options,
+                                    &request,
+                                    &download.url,
+                                    &cancel_task,
+                                )
+                                .await
+                            }
+                        };
+                        match resolved {
+                            Ok(resolved) => {
+                                // Remember the stream so a pause/retry resumes the
+                                // direct URL instead of re-resolving the page.
+                                if let Ok(mut pending) = engine.inner.media_requests.lock() {
+                                    if let Some(entry) = pending.get_mut(&task_id) {
+                                        entry.resolution = Some(resolved.clone());
+                                    }
+                                }
+                                let mut next = download;
+                                match engine.apply_media_resolution(&mut next, &resolved) {
+                                    Err(error) => Err(error),
+                                    Ok(()) => {
+                                        let ctx = TaskContext {
+                                            db,
+                                            settings,
+                                            rate_limiter: limiter,
+                                            http,
+                                            cancel: cancel_task,
+                                            emit,
+                                            auth_headers: None,
+                                        };
+                                        let mut task = DownloadTask::new(ctx, next.clone());
+                                        let outcome = task.run().await;
+                                        if outcome.is_ok() && engine.is_completed(&task_id) {
+                                            engine.add_subtitle_sidecars(
+                                                &next,
+                                                &resolved.subtitle_tracks,
+                                            );
+                                        }
+                                        outcome
+                                    }
+                                }
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    (Some(_), None, _) => Err(EngineError::new(
+                        ErrorCode::PreconditionFailed,
+                        "Media support is not configured; the shell must call DownloadEngine::set_video_options",
+                    )),
+                    (_, _, Err(error)) => Err(error),
+                    (None, _, _) => Err(EngineError::new(
+                        ErrorCode::Internal,
+                        "No media request is attached to this download",
+                    )),
+                },
+                TaskRoute::Http => {
+                    let ctx = TaskContext {
+                        db,
+                        settings,
+                        rate_limiter: limiter,
+                        http,
+                        cancel: cancel_task,
+                        emit,
+                        auth_headers: None,
+                    };
+                    let mut task = DownloadTask::new(ctx, download);
+                    task.run().await
+                }
             };
             if let Err(error) = &result {
                 engine.record_task_error(&task_id, error);
+            }
+            // A completed row no longer needs its media request. Paused,
+            // failed and canceled rows keep it so a resume/retry uses the same
+            // format and resolved stream.
+            if engine.is_completed(&task_id) {
+                if let Ok(mut pending) = engine.inner.media_requests.lock() {
+                    pending.remove(&task_id);
+                }
             }
             let _ = engine.running().remove(&task_id);
             engine.pump();
@@ -1283,8 +1488,91 @@ impl DownloadEngine {
                 cancel,
                 handle,
                 torrent,
+                video,
             },
         );
+    }
+
+    /// Rewrites a media-page row with the resolved stream before the HTTP task
+    /// plans it. The resolved URL is a direct file, not the page.
+    fn apply_media_resolution(
+        &self,
+        download: &mut Download,
+        resolved: &MediaPageResolution,
+    ) -> Result<(), EngineError> {
+        if resolved.url.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "The media resolver did not return a playable stream URL",
+            ));
+        }
+        let mut headers = download.headers.clone();
+        headers.extend(resolved.headers.clone());
+        let filename = resolved
+            .filename
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| download.filename.clone());
+        self.patch(
+            &download.id,
+            &DownloadPatch::new()
+                .url(&resolved.url)
+                .final_url(Some(&resolved.url))
+                .headers(&headers)
+                .filename(&filename),
+        )?;
+        download.url = resolved.url.clone();
+        download.final_url = Some(resolved.url.clone());
+        download.headers = headers;
+        download.filename = filename;
+        info!(
+            id = %download.id,
+            audio = resolved.audio_url.is_some(),
+            container = ?resolved.merge_container,
+            "Media page resolved to a direct stream"
+        );
+        Ok(())
+    }
+
+    fn is_completed(&self, id: &str) -> bool {
+        self.require_download(id)
+            .map(|download| download.status == DownloadStatus::Completed)
+            .unwrap_or(false)
+    }
+
+    /// Queues subtitle tracks as ordinary sidecar downloads.
+    fn add_subtitle_sidecars(&self, parent: &Download, tracks: &[MediaSubtitleTrack]) {
+        let stem = Path::new(&parent.filename)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "subtitle".to_string());
+        for track in tracks {
+            if track.url.is_empty() {
+                continue;
+            }
+            let mut name = format!("{stem}.{}", track.language);
+            if track.automatic {
+                name.push_str(".auto");
+            }
+            name.push('.');
+            name.push_str(if track.extension.is_empty() {
+                "srt"
+            } else {
+                &track.extension
+            });
+            let mut headers = parent.headers.clone();
+            headers.extend(track.headers.clone());
+            let request = AddDownloadRequest {
+                url: track.url.clone(),
+                filename: Some(sanitize_filename(&name)),
+                category: Some(parent.category),
+                headers,
+                ..AddDownloadRequest::default()
+            };
+            if let Err(error) = self.add(request) {
+                warn!(id = %parent.id, %error, "Could not queue a subtitle sidecar");
+            }
+        }
     }
 
     /// Persists the terminal state of a task that returned without one.

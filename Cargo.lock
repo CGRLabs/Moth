@@ -2319,6 +2319,7 @@ dependencies = [
  "moth-db",
  "moth-net",
  "moth-torrent",
+ "moth-video",
  "serde",
  "serde_json",
  "sha1",
