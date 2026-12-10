@@ -204,13 +204,13 @@ pub async fn verify_against_disk(
 /// Unfinished downloads are candidates. Completed, canceled and review rows
 /// are left alone.
 fn is_candidate(download: &Download) -> bool {
-    // TODO(torrent): exclude BitTorrent sources once the torrent engine is
-    // ported (`isTorrentSource` in the TypeScript app). Until then every
-    // download is treated as an HTTP transfer.
-    !matches!(
-        download.status,
-        DownloadStatus::Completed | DownloadStatus::Canceled | DownloadStatus::Review
-    )
+    // BitTorrent rows have their own piece state and a per-download directory
+    // instead of a partial file; the torrent engine resumes them itself.
+    !moth_core::torrent::is_torrent_source(&download.url)
+        && !matches!(
+            download.status,
+            DownloadStatus::Completed | DownloadStatus::Canceled | DownloadStatus::Review
+        )
 }
 
 /// Reconciles one download. Errors here are caught per row by

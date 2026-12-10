@@ -23,11 +23,18 @@ use moth_core::{
 };
 use moth_db::{Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
 use moth_net::{CancelToken, HttpClient};
+use moth_torrent::{TorrentEngine, TorrentHandle};
 use tokio::sync::{broadcast, mpsc};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 use crate::recovery::{run_recovery, verify_against_disk, RecoveryOptions, RecoveryReport};
-use crate::task::{filename_from_url, DownloadTask, TaskContext, TaskEvent, TaskProgress};
+use crate::task::{
+    filename_from_url, sanitize_filename, DownloadTask, TaskContext, TaskEvent, TaskProgress,
+};
+use crate::torrent_task::{
+    torrent_download_dir, torrent_metainfo_path, TorrentContext, TorrentControl,
+};
 
 /// Events the UI or an agent observes.
 #[derive(Debug, Clone)]
@@ -44,6 +51,8 @@ pub enum EngineEvent {
 struct RunningTask {
     cancel: CancelToken,
     handle: tokio::task::JoinHandle<()>,
+    /// Present when the task is a BitTorrent transfer.
+    torrent: Option<TorrentControl>,
 }
 
 /// Queue constraints derived from persisted plans for one pump decision.
@@ -71,6 +80,12 @@ struct EngineInner {
     /// One-second plan scheduler; absent until `start` and after `shutdown`.
     scheduler: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     shutting_down: AtomicBool,
+    /// BitTorrent session, created on the first torrent job. Torrent tasks do
+    /// not share the HTTP limiter, quotas or range recovery.
+    torrent: Arc<AsyncMutex<Option<TorrentEngine>>>,
+    /// Torrent handles stopped by a pause or failure. Kept until the download
+    /// is removed (or resumed), so their file handles can be released.
+    parked: Arc<StdMutex<HashMap<DownloadId, TorrentHandle>>>,
 }
 
 /// Handle to the running engine. Cloneable; all clones share one engine.
@@ -104,6 +119,8 @@ impl DownloadEngine {
             started_at: Instant::now(),
             scheduler: StdMutex::new(None),
             shutting_down: AtomicBool::new(false),
+            torrent: Arc::new(AsyncMutex::new(None)),
+            parked: Arc::new(StdMutex::new(HashMap::new())),
         });
 
         // Forward task events to subscribers and keep live counters current.
@@ -185,15 +202,22 @@ impl DownloadEngine {
     /// Adds a download and queues it.
     pub fn add(&self, request: AddDownloadRequest) -> Result<Download, EngineError> {
         validate_url(&request.url)?;
+        let torrent = moth_core::torrent::is_torrent_source(&request.url);
         let filename = request
             .filename
             .clone()
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| filename_from_url(&request.url));
+            .unwrap_or_else(|| {
+                if torrent {
+                    torrent_filename(&request.url)
+                } else {
+                    filename_from_url(&request.url)
+                }
+            });
         let now = now_ms();
         let id = uuid::Uuid::new_v4().to_string();
         let priority = self.next_priority()?;
-        let download = Download {
+        let mut download = Download {
             id: id.clone(),
             url: request.url,
             final_url: None,
@@ -232,6 +256,15 @@ impl DownloadEngine {
             started_at: None,
             completed_at: None,
         };
+        if torrent {
+            // Torrents live in their own per-download directory under the
+            // managed sidecar root, like the TypeScript app.
+            download.temp_path = torrent_download_dir(&self.settings(), &id)
+                .to_string_lossy()
+                .into_owned();
+            download.content_type = Some("application/x-bittorrent".to_string());
+            download.accept_ranges = false;
+        }
         {
             let db = self.lock_db()?;
             DownloadRepository::new(&db).insert(&download).map_err(db_error)?;
@@ -244,6 +277,9 @@ impl DownloadEngine {
     /// Pauses a running or queued download. Progress is kept.
     pub fn pause(&self, id: &str) -> Result<Download, EngineError> {
         if let Some(running) = self.running().get(id) {
+            if let Some(torrent) = &running.torrent {
+                torrent.pause();
+            }
             running.cancel.cancel();
         } else {
             self.dequeue(id);
@@ -276,6 +312,9 @@ impl DownloadEngine {
     /// Stops a download and marks it canceled. Files are left for `remove`.
     pub fn cancel(&self, id: &str) -> Result<Download, EngineError> {
         if let Some(running) = self.running().get(id) {
+            if let Some(torrent) = &running.torrent {
+                torrent.cancel(false);
+            }
             running.cancel.cancel();
         }
         self.dequeue(id);
@@ -309,11 +348,25 @@ impl DownloadEngine {
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<(), EngineError> {
         let running = self.running().remove(id);
         if let Some(running) = running {
+            if let Some(torrent) = &running.torrent {
+                torrent.cancel(delete_files);
+            }
             running.cancel.cancel();
             let _ = running.handle.await;
         }
         self.dequeue(id);
         let download = self.require_download(id)?;
+        let parked = self
+            .inner
+            .parked
+            .lock()
+            .ok()
+            .and_then(|mut parked| parked.remove(id));
+        if let Some(handle) = parked {
+            if let Err(error) = handle.remove(delete_files).await {
+                warn!(id, error = %error, "Could not remove a parked torrent");
+            }
+        }
         if delete_files {
             for path in [Some(download.temp_path.clone()), download.final_path.clone()]
                 .into_iter()
@@ -322,12 +375,22 @@ impl DownloadEngine {
                 if path.is_empty() {
                     continue;
                 }
-                match tokio::fs::remove_file(&path).await {
+                match remove_path(&path).await {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         warn!(path, error = %error, "Could not delete download file");
                     }
+                }
+            }
+        }
+        if moth_core::torrent::is_torrent_source(&download.url) {
+            let path = torrent_metainfo_path(&self.settings(), id);
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(path = %path.display(), error = %error, "Could not delete torrent metainfo");
                 }
             }
         }
@@ -341,12 +404,15 @@ impl DownloadEngine {
     }
 
     pub fn pause_all(&self) {
-        let running: Vec<(String, CancelToken)> = self
+        let running: Vec<(CancelToken, Option<TorrentControl>)> = self
             .running()
-            .iter()
-            .map(|(id, task)| (id.clone(), task.cancel.clone()))
+            .values()
+            .map(|task| (task.cancel.clone(), task.torrent.clone()))
             .collect();
-        for (_, cancel) in running {
+        for (cancel, torrent) in running {
+            if let Some(torrent) = torrent {
+                torrent.pause();
+            }
             cancel.cancel();
         }
         let queued: Vec<String> = self.queue().drain(..).collect();
@@ -658,10 +724,17 @@ impl DownloadEngine {
             map.drain().map(|(_, task)| task).collect()
         };
         for task in &running {
+            if let Some(torrent) = &task.torrent {
+                torrent.pause();
+            }
             task.cancel.cancel();
         }
         for task in running {
             let _ = task.handle.await;
+        }
+        let torrent = { self.inner.torrent.lock().await.take() };
+        if let Some(torrent) = torrent {
+            torrent.shutdown().await;
         }
         info!("Engine stopped");
     }
@@ -1158,27 +1231,60 @@ impl DownloadEngine {
     fn spawn_task(&self, download: Download) {
         let id = download.id.clone();
         let cancel = CancelToken::new();
-        let ctx = TaskContext {
-            db: self.inner.db.clone(),
-            settings: self.settings(),
-            rate_limiter: self.inner.limiter.clone(),
-            http: self.inner.http.clone(),
-            cancel: cancel.clone(),
-            emit: self.inner.task_tx.clone(),
-            auth_headers: None,
-        };
+        let torrent = moth_core::torrent::is_torrent_source(&download.url)
+            .then(TorrentControl::new);
         let engine = self.clone();
         let task_id = id.clone();
+        let settings = self.settings();
+        let db = self.inner.db.clone();
+        let http = self.inner.http.clone();
+        let emit = self.inner.task_tx.clone();
+        let limiter = self.inner.limiter.clone();
+        let torrent_engine = self.inner.torrent.clone();
+        let parked = self.inner.parked.clone();
+        let cancel_task = cancel.clone();
+        let control = torrent.clone();
         let handle = tokio::spawn(async move {
-            let mut task = DownloadTask::new(ctx, download);
-            let result = task.run().await;
+            let result = if let Some(control) = control {
+                let ctx = TorrentContext {
+                    db,
+                    settings,
+                    http,
+                    engine: torrent_engine,
+                    parked,
+                    cancel: cancel_task,
+                    emit,
+                    control,
+                };
+                let mut task = crate::torrent_task::TorrentTask::new(ctx, download);
+                task.run().await
+            } else {
+                let ctx = TaskContext {
+                    db,
+                    settings,
+                    rate_limiter: limiter,
+                    http,
+                    cancel: cancel_task,
+                    emit,
+                    auth_headers: None,
+                };
+                let mut task = DownloadTask::new(ctx, download);
+                task.run().await
+            };
             if let Err(error) = &result {
                 engine.record_task_error(&task_id, error);
             }
             let _ = engine.running().remove(&task_id);
             engine.pump();
         });
-        self.running().insert(id, RunningTask { cancel, handle });
+        self.running().insert(
+            id,
+            RunningTask {
+                cancel,
+                handle,
+                torrent,
+            },
+        );
     }
 
     /// Persists the terminal state of a task that returned without one.
@@ -1223,6 +1329,11 @@ fn snapshot_for(download: &Download) -> DownloadSnapshot {
 }
 
 fn validate_url(url: &str) -> Result<(), EngineError> {
+    // BitTorrent sources (magnet, remote .torrent, imported .torrent) are not
+    // HTTP transfers and are routed to the torrent task.
+    if moth_core::torrent::is_torrent_source(url) {
+        return Ok(());
+    }
     let parsed = url::Url::parse(url).map_err(|_| {
         EngineError::new(ErrorCode::PreconditionFailed, format!("Not a valid URL: {url}"))
     })?;
@@ -1233,6 +1344,31 @@ fn validate_url(url: &str) -> Result<(), EngineError> {
         ));
     }
     Ok(())
+}
+
+/// Default display name for a torrent row.
+fn torrent_filename(url: &str) -> String {
+    let name = if let Some(magnet) = moth_core::torrent::parse_magnet_uri(url) {
+        magnet
+            .display_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "torrent".to_string())
+    } else if moth_core::torrent::is_imported_torrent_file_uri(url) {
+        let tail = &url[url.len().saturating_sub(8)..];
+        format!("Torrent {tail}")
+    } else {
+        filename_from_url(url)
+    };
+    sanitize_filename(&name)
+}
+
+/// Deletes a file, or a whole directory for torrent downloads.
+async fn remove_path(path: &str) -> std::io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(path).await,
+        Ok(_) => tokio::fs::remove_file(path).await,
+        Err(error) => Err(error),
+    }
 }
 
 fn db_error(error: moth_db::DbError) -> EngineError {

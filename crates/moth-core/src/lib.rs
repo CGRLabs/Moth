@@ -11,11 +11,16 @@ pub mod if_range;
 pub mod planner;
 pub mod queue_plan;
 pub mod rate_limiter;
+pub mod torrent;
 pub mod types;
 
 pub use error::{EngineError, is_canceled};
 pub use queue_plan::{
     CreateQueuePlanRequest, QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus,
     QueuePlanStrategy,
+};
+pub use torrent::{
+    MagnetInfo, is_imported_torrent_file_uri, is_torrent_file_url, is_torrent_source,
+    parse_magnet_uri,
 };
 pub use types::*;
