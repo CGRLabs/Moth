@@ -23,6 +23,7 @@ moth-core = { path = "crates/moth-core" }
 moth-db = { path = "crates/moth-db" }
 moth-net = { path = "crates/moth-net" }
 moth-engine = { path = "crates/moth-engine" }
+moth-huggingface = { path = "crates/moth-huggingface" }
 moth-ingest = { path = "crates/moth-ingest" }
 
 anyhow = "1"

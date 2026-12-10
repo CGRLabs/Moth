@@ -36,6 +36,7 @@ async fn run() -> Result<(), EngineError> {
     match args.first().map(String::as_str) {
         Some("download") => download(&args[1..]).await,
         Some("serve") => serve(&args[1..]).await,
+        Some("hf") => hf(&args[1..]).await,
         Some("help") | Some("--help") | Some("-h") | None => {
             print_help();
             Ok(())
@@ -53,6 +54,7 @@ fn print_help() {
     println!("Usage:");
     println!("  moth download <url> --output <file> [options]");
     println!("  moth serve [--data-dir <dir>] [--port <port>] [--download-dir <dir>]");
+    println!("  moth hf <huggingface-url>");
     println!();
     println!("Options:");
     println!("  --output, -o <file>   Final path for the downloaded file");
@@ -280,6 +282,42 @@ async fn serve(args: &[String]) -> Result<(), EngineError> {
         .map_err(|error| EngineError::new(ErrorCode::Internal, error.to_string()))?;
     handle.close().await;
     engine.shutdown().await;
+    Ok(())
+}
+
+/// Prints the metadata Hugging Face returns for a repo URL. Metadata only:
+/// this never fetches file bytes.
+async fn hf(args: &[String]) -> Result<(), EngineError> {
+    let url = args
+        .first()
+        .filter(|value| !value.starts_with('-'))
+        .ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "Usage: moth hf <huggingface-url>",
+            )
+        })?;
+    let fetcher = moth_huggingface::ReqwestJsonFetcher::new()?;
+    let inspection = moth_huggingface::inspect(&fetcher, url, None).await?;
+    println!("{}", inspection.title);
+    println!(
+        "kind {:?} · revision {} · gated {} · {} files in {} folders · {}",
+        inspection.repo_ref.kind,
+        inspection.repo_ref.revision,
+        inspection.gated,
+        inspection.files.len(),
+        inspection.folders.len(),
+        format_bytes(inspection.total_size)
+    );
+    if inspection.truncated {
+        println!("(listing truncated)");
+    }
+    for file in inspection.files.iter().take(10) {
+        println!("  {:<52} {:>10}  {:?}", file.path, format_bytes(file.size), file.storage);
+    }
+    if inspection.files.len() > 10 {
+        println!("  … {} more", inspection.files.len() - 10);
+    }
     Ok(())
 }
 

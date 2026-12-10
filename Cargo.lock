@@ -1942,6 +1942,7 @@ dependencies = [
  "moth-core",
  "moth-db",
  "moth-engine",
+ "moth-huggingface",
  "moth-ingest",
  "moth-net",
  "tokio",
