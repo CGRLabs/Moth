@@ -18,6 +18,7 @@ use moth_db::{
     Database, QueuePlanRepository, SettingsRepository,
 };
 use moth_engine::{DownloadEngine, EngineEvent, RecoveryReport};
+use moth_huggingface::{inspect as inspect_hugging_face, ReqwestJsonFetcher};
 use moth_net::HttpClient;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -531,6 +532,32 @@ async fn dispatch(
             .map_err(|_| internal("Settings lock poisoned")),
 
         "moth:engine:stats" => to_value(&state.engine.get_stats()),
+
+        // --- Hugging Face ---------------------------------------------------
+        // Metadata only: inspection never fetches file bytes and never accepts
+        // a repository agreement on the user's behalf.
+        "moth:huggingFace:inspect" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_argument("A Hugging Face url is required"))?;
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            let inspection = inspect_hugging_face(&fetcher, url, None)
+                .await
+                .map_err(engine_error)?;
+            to_value(&inspection)
+        }
+
+        // No OS-vault token store in the Rust rewrite yet. Report a
+        // disconnected account so the panel can still browse public repos.
+        "moth:huggingFace:status" => Ok(json!({
+            "connected": false,
+            "username": null,
+            "tokenType": null,
+            "validatedAt": null,
+            "persisted": false,
+            "message": null
+        })),
 
         "moth:queuePlan:list" => {
             let plans = {

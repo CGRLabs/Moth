@@ -24,4 +24,5 @@ tokio = { version = "1", features = ["full"] }
 moth-core = { path = "../../crates/moth-core" }
 moth-db = { path = "../../crates/moth-db" }
 moth-engine = { path = "../../crates/moth-engine" }
+moth-huggingface = { path = "../../crates/moth-huggingface" }
 moth-net = { path = "../../crates/moth-net" }

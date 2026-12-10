@@ -2064,6 +2064,7 @@ dependencies = [
  "moth-core",
  "moth-db",
  "moth-engine",
+ "moth-huggingface",
  "moth-net",
  "serde",
  "serde_json",
@@ -2090,6 +2091,19 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "moth-huggingface"
+version = "0.1.0"
+dependencies = [
+ "moth-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
