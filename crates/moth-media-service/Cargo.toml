@@ -1,0 +1,17 @@
+[package]
+name = "moth-media-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Moth media metadata service: tag resolution, merge precedence and artwork"
+
+[dependencies]
+moth-db = { workspace = true }
+moth-media = { path = "../moth-media" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

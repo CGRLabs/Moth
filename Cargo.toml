@@ -9,6 +9,8 @@ members = [
   "crates/moth-media",
   "crates/moth-huggingface",
   "crates/moth-torrent",
+  "crates/moth-media-service",
+  "crates/moth-video",
   "crates/moth-app",
 ]
 
