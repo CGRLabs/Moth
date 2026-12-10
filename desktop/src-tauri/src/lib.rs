@@ -17,12 +17,13 @@ use moth_db::schema::migrate;
 use moth_db::{
     Database, DownloadRepository, QueuePlanRepository, SettingsRepository,
 };
-use moth_engine::{DownloadEngine, EngineEvent, RecoveryReport};
+use moth_engine::{DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport};
 use moth_huggingface::{inspect as inspect_hugging_face, ReqwestJsonFetcher};
 use moth_media_service::{
     MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
 };
 use moth_net::HttpClient;
+use moth_video::{AudioOutputFormat, EnsureHelpersOptions, VideoCaptureFormat};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -137,6 +138,29 @@ async fn init_state(
     let transfer = transfer_settings(&settings, &download_dir);
 
     let engine = DownloadEngine::new(db, transfer, HttpClient::new()?)?;
+    // Media helper binaries live under the app data dir unless the user chose
+    // another folder; versions are pinned by the persisted settings.
+    engine.set_video_options(EnsureHelpersOptions {
+        user_data_dir: data_dir.clone(),
+        helper_dir: settings
+            .get("helperDir")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        yt_dlp_version: settings
+            .get("ytDlpVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("2026.08.19")
+            .to_string(),
+        ffmpeg_version: settings
+            .get("ffmpegVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("7.1")
+            .to_string(),
+        on_progress: None,
+        platform: None,
+        path_dirs: None,
+    });
     // The limiter starts unlimited; honour the persisted global cap.
     let _ = engine.set_global_speed_limit(
         settings
@@ -532,10 +556,19 @@ async fn dispatch(
                     object.remove("headers");
                 }
             }
+            // A requested media shape (format/quality/audio/subtitles) routes
+            // through the video pipeline; a plain URL keeps the direct path.
+            let media = media_options_from(&args);
             let request: AddDownloadRequest = serde_json::from_value(args).map_err(|error| {
                 invalid_argument(format!("Invalid addDownload request: {error}"))
             })?;
-            let download = state.engine.add(request).map_err(engine_error)?;
+            let download = match media {
+                Some(options) => state
+                    .engine
+                    .add_media(request, options)
+                    .map_err(engine_error)?,
+                None => state.engine.add(request).map_err(engine_error)?,
+            };
             emit_download(app, &download);
             emit_stats(app, &state.engine);
             Ok(json!({
@@ -812,6 +845,42 @@ fn engine_error(error: EngineError) -> Value {
         "message": error.message,
         "retryable": error.retryable,
         "httpStatus": error.http_status
+    })
+}
+
+/// Extracts the optional media shape from a renderer add request.
+fn media_options_from(args: &Value) -> Option<MediaRequestOptions> {
+    let format = args.get("format").and_then(Value::as_str)?;
+    let format = if format == "audio" {
+        VideoCaptureFormat::Audio
+    } else {
+        VideoCaptureFormat::Video
+    };
+    let video_quality = args.get("videoQuality").and_then(Value::as_u64).unwrap_or(720) as u32;
+    let audio_format = match args.get("audioFormat").and_then(Value::as_str) {
+        Some("mp3") => AudioOutputFormat::Mp3,
+        _ => AudioOutputFormat::Source,
+    };
+    let subtitle_languages: Vec<String> = args
+        .get("subtitleLanguages")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let header = |name: &str| {
+        args.get("headers")
+            .and_then(|headers| headers.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Some(MediaRequestOptions {
+        format,
+        video_quality,
+        audio_format,
+        subtitle_languages,
+        cookies: header("cookie"),
+        user_agent: header("user-agent"),
+        referer: header("referer"),
+        requested_filename: args.get("filename").and_then(Value::as_str).map(str::to_owned),
     })
 }
 

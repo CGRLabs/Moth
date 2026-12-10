@@ -3195,6 +3195,7 @@ dependencies = [
  "moth-huggingface",
  "moth-media-service",
  "moth-net",
+ "moth-video",
  "serde",
  "serde_json",
  "tauri",
@@ -3213,6 +3214,7 @@ dependencies = [
  "moth-db",
  "moth-net",
  "moth-torrent",
+ "moth-video",
  "serde",
  "serde_json",
  "sha1",
@@ -3282,6 +3284,22 @@ dependencies = [
  "moth-net",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "moth-video"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "md-5",
+ "moth-core",
+ "moth-net",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "url",

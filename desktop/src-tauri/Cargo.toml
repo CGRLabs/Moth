@@ -27,3 +27,4 @@ moth-engine = { path = "../../crates/moth-engine" }
 moth-huggingface = { path = "../../crates/moth-huggingface" }
 moth-media-service = { path = "../../crates/moth-media-service" }
 moth-net = { path = "../../crates/moth-net" }
+moth-video = { path = "../../crates/moth-video" }
