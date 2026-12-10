@@ -9,7 +9,7 @@ Updated: M3 nearly complete - torrent, media service, HF auth and the video pipe
 | M0 skeleton and contracts | done |
 | M1 foundation crates | done |
 | M2 transfer engine + queue + CLI | done |
-| M3 feature parity modules | nearly done - media routing integration in flight |
+| M3 feature parity modules | nearly done - media routing integrated |
 | M4 UI shell (Tauri + renderer) | in progress - shell runs, most engine IPC wired |
 | M5 packaging and legacy data import | not started |
 
@@ -54,7 +54,7 @@ connect, extension/window methods, clipboard/theme helpers.
 
 ## Remaining
 
-- Engine integration of the video pipeline (in flight).
+- Engine integration of the video pipeline (done).
 - Desktop IPC for torrent/video/media panels; extension media routing.
 - Media-page resolution for non-YouTube pages in the engine.
 - Packaging (NSIS installer) and legacy TypeScript database import.
@@ -65,3 +65,4 @@ connect, extension/window methods, clipboard/theme helpers.
 - `EngineError` has no structured context field; `Retry-After` is a message hint.
 - Activity events are not emitted (no ActivityRepository yet).
 - Torrent speed limits are applied at add time only.
+
