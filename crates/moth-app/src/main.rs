@@ -37,6 +37,7 @@ async fn run() -> Result<(), EngineError> {
         Some("download") => download(&args[1..]).await,
         Some("serve") => serve(&args[1..]).await,
         Some("hf") => hf(&args[1..]).await,
+        Some("import") => import_legacy(&args[1..]).await,
         Some("help") | Some("--help") | Some("-h") | None => {
             print_help();
             Ok(())
@@ -55,6 +56,7 @@ fn print_help() {
     println!("  moth download <url> --output <file> [options]");
     println!("  moth serve [--data-dir <dir>] [--port <port>] [--download-dir <dir>]");
     println!("  moth hf <huggingface-url>");
+    println!("  moth import <legacy-moth.db> [--data-dir <dir>]");
     println!();
     println!("Options:");
     println!("  --output, -o <file>   Final path for the downloaded file");
@@ -318,6 +320,46 @@ async fn hf(args: &[String]) -> Result<(), EngineError> {
     if inspection.files.len() > 10 {
         println!("  … {} more", inspection.files.len() - 10);
     }
+    Ok(())
+}
+
+/// Copies an existing TypeScript Moth database into this profile's database.
+/// The source file is opened read-only and never modified.
+async fn import_legacy(args: &[String]) -> Result<(), EngineError> {
+    let mut legacy: Option<PathBuf> = None;
+    let mut data_dir = PathBuf::from(".moth");
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--data-dir" => {
+                if let Some(value) = args.get(index + 1) {
+                    data_dir = PathBuf::from(value);
+                }
+                index += 2;
+            }
+            value if !value.starts_with('-') => {
+                legacy = Some(PathBuf::from(value));
+                index += 1;
+            }
+            other => {
+                return Err(EngineError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("Unknown argument: {other}"),
+                ));
+            }
+        }
+    }
+    let legacy = legacy.ok_or_else(|| {
+        EngineError::new(
+            ErrorCode::PreconditionFailed,
+            "Usage: moth import <legacy-moth.db> [--data-dir <dir>]",
+        )
+    })?;
+    std::fs::create_dir_all(&data_dir).map_err(EngineError::from)?;
+    let db = Database::open(data_dir.join("moth.db")).map_err(db_error)?;
+    migrate(&db).map_err(db_error)?;
+    let report = moth_db::import::import_legacy_database(&legacy, &db).map_err(db_error)?;
+    println!("{}", report.summary());
     Ok(())
 }
 
