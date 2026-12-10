@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moth_core::{
@@ -15,10 +15,13 @@ use moth_core::{
 };
 use moth_db::schema::migrate;
 use moth_db::{
-    Database, QueuePlanRepository, SettingsRepository,
+    Database, DownloadRepository, QueuePlanRepository, SettingsRepository,
 };
 use moth_engine::{DownloadEngine, EngineEvent, RecoveryReport};
 use moth_huggingface::{inspect as inspect_hugging_face, ReqwestJsonFetcher};
+use moth_media_service::{
+    MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
+};
 use moth_net::HttpClient;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -36,9 +39,12 @@ const EVENT_SPEED_HISTORY: &str = "moth:event:speed:history";
 const EVENT_RECOVERY_REPORT: &str = "moth:event:recovery:report";
 const EVENT_QUEUE_PLANS_CHANGED: &str = "moth:event:queuePlans:changed";
 const EVENT_SETTINGS_CHANGED: &str = "moth:event:settings:changed";
+const EVENT_MEDIA_UPDATED: &str = "moth:event:media:updated";
 
 pub struct AppState {
     engine: DownloadEngine,
+    /// Shared with the artwork protocol handler and completion hook.
+    media: Arc<MediaService>,
     /// Second connection for metadata reads (settings, queue plans) that the
     /// engine does not expose directly. SQLite WAL supports this safely.
     db: Mutex<Database>,
@@ -49,6 +55,46 @@ pub struct AppState {
 
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("moth-artwork", |ctx, request| {
+            use tauri::http::Response;
+
+            let not_found = || {
+                let body: std::borrow::Cow<'static, [u8]> =
+                    std::borrow::Cow::Borrowed(&[]);
+                Response::builder()
+                    .status(404)
+                    .body(body)
+                    .expect("static 404 response")
+            };
+
+            let Some(state) = ctx.app_handle().try_state::<AppState>() else {
+                return not_found();
+            };
+            // Artwork names are content-addressed (hex + extension), so the URL
+            // segment needs no percent-decoding.
+            let Some(filename) = request.uri().path().rsplit('/').next() else {
+                return not_found();
+            };
+            let Some(path) = state.media.resolve_artwork_request(filename) else {
+                return not_found();
+            };
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let mime = match path.extension().and_then(|value| value.to_str()) {
+                        Some("png") => "image/png",
+                        Some("jpg") | Some("jpeg") => "image/jpeg",
+                        Some("gif") => "image/gif",
+                        Some("webp") => "image/webp",
+                        _ => "application/octet-stream",
+                    };
+                    Response::builder()
+                        .header("content-type", mime)
+                        .body(bytes.into())
+                        .unwrap_or_else(|_| not_found())
+                }
+                Err(_) => not_found(),
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let state = tauri::async_runtime::block_on(init_state(&handle))?;
@@ -102,8 +148,32 @@ async fn init_state(
     // Fresh connection for metadata reads.
     let metadata_db = Database::open(&db_path)?;
 
+    // Media metadata service: its own connection (WAL allows it), artwork
+    // stored under the app-data directory.
+    let media_db = Database::open(&db_path)?;
+    let artwork_base = if cfg!(windows) {
+        // WebView2 only serves custom schemes through http://<scheme>.localhost.
+        "http://moth-artwork.localhost/file/"
+    } else {
+        "moth-artwork://file/"
+    };
+    let media = Arc::new(MediaService::new(MediaServiceOptions {
+        db: media_db,
+        artwork_base: artwork_base.to_string(),
+        artwork_dir: data_dir.join("artwork"),
+        read_embedded_tags: settings
+            .get("readEmbeddedTags")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        write_media_tags: settings
+            .get("writeMediaTags")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }));
+
     Ok(AppState {
         engine,
+        media,
         db: Mutex::new(metadata_db),
         settings: Mutex::new(settings),
         startup_recovery: Mutex::new(Some(report)),
@@ -266,6 +336,24 @@ fn forward_engine_event(app: &AppHandle, engine: &DownloadEngine, event: EngineE
             emit_stats(app, engine);
         }
         EngineEvent::Finished { id, final_path } => {
+            // Resolve metadata after completion. The service swallows every
+            // failure, so this can never affect the download itself.
+            if let Some(state) = app.try_state::<AppState>() {
+                let media = state.media.clone();
+                drop(state);
+                let media_app = app.clone();
+                let media_id = id.clone();
+                let media_path = final_path.clone();
+                tauri::async_runtime::spawn(async move {
+                    if media
+                        .resolve_after_download(&media_id, Path::new(&media_path), None)
+                        .await
+                        .is_some()
+                    {
+                        let _ = media_app.emit(EVENT_MEDIA_UPDATED, json!({ "id": media_id }));
+                    }
+                });
+            }
             let snapshot = engine.get_snapshot(&id).ok().flatten();
             let (filename, size, checksum, duration_ms) = match snapshot {
                 Some(snapshot) => {
@@ -617,6 +705,48 @@ async fn dispatch(
             .lock()
             .map(|settings| settings.clone())
             .map_err(|_| internal("Settings lock poisoned")),
+
+        // --- media metadata -------------------------------------------------
+        "moth:app:getMediaMetadata" => {
+            let id = arg_id(&args)?;
+            match state.media.get_view(&id) {
+                Some(view) => to_value(&view),
+                None => Ok(Value::Null),
+            }
+        }
+
+        "moth:app:setMediaMetadata" => {
+            let id = arg_id(&args)?;
+            let patch: MediaMetadataPatch = serde_json::from_value(
+                args.get("patch").cloned().unwrap_or_else(|| json!({})),
+            )
+            .map_err(|error| invalid_argument(format!("Invalid metadata patch: {error}")))?;
+            match state.media.apply_manual_edit(&id, &patch) {
+                Some(view) => {
+                    let _ = app.emit(EVENT_MEDIA_UPDATED, json!({ "id": id }));
+                    to_value(&view)
+                }
+                None => Ok(Value::Null),
+            }
+        }
+
+        "moth:app:writeMediaTags" => {
+            let id = arg_id(&args)?;
+            let path = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| internal("Database lock poisoned"))?;
+                let row = DownloadRepository::new(&db)
+                    .get(&id)
+                    .map_err(db_error)?
+                    .ok_or_else(|| invalid_argument("Unknown download"))?;
+                row.final_path.unwrap_or(row.temp_path)
+            };
+            let outcome = MediaWriteOutcome::from(state.media.write_to_file(&id, Path::new(&path)));
+            let _ = app.emit(EVENT_MEDIA_UPDATED, json!({ "id": id }));
+            to_value(&outcome)
+        }
 
         "moth:engine:stats" => to_value(&state.engine.get_stats()),
 
