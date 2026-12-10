@@ -35,6 +35,7 @@ const EVENT_ENGINE_STATS: &str = "moth:event:engine:stats";
 const EVENT_SPEED_HISTORY: &str = "moth:event:speed:history";
 const EVENT_RECOVERY_REPORT: &str = "moth:event:recovery:report";
 const EVENT_QUEUE_PLANS_CHANGED: &str = "moth:event:queuePlans:changed";
+const EVENT_SETTINGS_CHANGED: &str = "moth:event:settings:changed";
 
 pub struct AppState {
     engine: DownloadEngine,
@@ -522,6 +523,92 @@ async fn dispatch(
             let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": removed }));
             emit_stats(app, &state.engine);
             Ok(json!({ "removed": removed }))
+        }
+
+        "moth:download:setPriority" => {
+            let id = arg_id(&args)?;
+            let priority = args.get("priority").and_then(Value::as_i64).unwrap_or(0);
+            let download = state.engine.set_priority(&id, priority).map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        "moth:download:setSpeedLimit" => {
+            let id = arg_id(&args)?;
+            let limit = args.get("speedLimit").and_then(Value::as_u64);
+            let download = state.engine.set_speed_limit(&id, limit).map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        "moth:download:reorder" => {
+            let ordered: Vec<String> = args
+                .get("orderedIds")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            state.engine.reorder(&ordered).map_err(engine_error)?;
+            Ok(Value::Null)
+        }
+
+        "moth:engine:rescan" => {
+            let id = args.get("id").and_then(Value::as_str);
+            let report = state.engine.rescan(id).await.map_err(engine_error)?;
+            let details: Vec<Value> = report
+                .details
+                .iter()
+                .map(|action| {
+                    json!({
+                        "id": action.id,
+                        "action": format!("{:?}", action.action).to_lowercase(),
+                        "bytesKept": action.bytes_kept,
+                        "chunksKept": action.chunks_kept,
+                        "chunksReset": action.chunks_reset,
+                        "note": action.note
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "scanned": report.scanned,
+                "repaired": report.repaired,
+                "bytesRecovered": report.bytes_recovered,
+                "durationMs": report.duration_ms,
+                "details": details
+            }))
+        }
+
+        "moth:settings:set" => {
+            // The renderer sends a partial AppSettings object. Shallow merge is
+            // enough: every leaf the UI edits is a top-level key, and nested
+            // objects (category folders) are sent whole.
+            let merged = {
+                let mut settings = state
+                    .settings
+                    .lock()
+                    .map_err(|_| internal("Settings lock poisoned"))?;
+                *settings = merge_settings(Some(args), settings.clone());
+                settings.clone()
+            };
+            {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| internal("Database lock poisoned"))?;
+                SettingsRepository::new(&db)
+                    .set_json(SETTINGS_KEY, &merged)
+                    .map_err(db_error)?;
+            }
+            let download_dir = merged
+                .get("downloadDirectory")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            state.engine.set_settings(transfer_settings(&merged, &download_dir));
+            let _ = state
+                .engine
+                .set_global_speed_limit(merged.get("globalSpeedLimit").and_then(Value::as_u64));
+            let _ = app.emit(EVENT_SETTINGS_CHANGED, merged.clone());
+            Ok(merged)
         }
 
         // --- settings & engine --------------------------------------------
