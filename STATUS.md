@@ -11,7 +11,7 @@ Updated: M3 nearly complete - torrent, media service, HF auth and the video pipe
 | M2 transfer engine + queue + CLI | done |
 | M3 feature parity modules | nearly done - media routing integrated |
 | M4 UI shell (Tauri + renderer) | in progress - shell runs, most engine IPC wired |
-| M5 packaging and legacy data import | not started |
+| M5 packaging and legacy data import | done - installers build, legacy import verified |
 
 ## Crates
 
@@ -50,14 +50,16 @@ connect, extension/window methods, clipboard/theme helpers.
   killed and resumed without losing verified chunks; a GitHub release exe
   downloaded fully and verified.
 - Desktop exe launches and renders; window sized to the original 1180x660.
-- GUI parity baseline in `docs/baseline/`.
+- GUI parity baseline in `docs/baseline`.
+- Windows installers (NSIS + MSI) built; `moth import` migrated a real legacy database
+  (19 downloads, 3958 chunks, 30 settings, 18 media rows, zero warnings).
 
 ## Remaining
 
 - Engine integration of the video pipeline (done).
 - Desktop IPC for torrent/video/media panels; extension media routing.
 - Media-page resolution for non-YouTube pages in the engine.
-- Packaging (NSIS installer) and legacy TypeScript database import.
+
 - Known limits: v2-only magnets unsupported by librqbit; no live swarm test.
 
 ## Open items
@@ -65,4 +67,5 @@ connect, extension/window methods, clipboard/theme helpers.
 - `EngineError` has no structured context field; `Retry-After` is a message hint.
 - Activity events are not emitted (no ActivityRepository yet).
 - Torrent speed limits are applied at add time only.
+
 
