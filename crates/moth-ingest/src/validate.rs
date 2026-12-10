@@ -1,9 +1,14 @@
 //! Validation of the browser-extension `/ingest` payload.
 //!
 //! Mirrors `validateIngestRequest` in the TypeScript server: a required
-//! http(s) URL, bounded optional strings, and the media-shape fields the
+//! source URL, bounded optional strings, and the media-shape fields the
 //! extension can send. Over-long optional strings are rejected instead of
 //! silently truncated.
+//!
+//! The accepted sources are http(s), BitTorrent magnets and imported
+//! `.torrent` references (`moth-torrent-file:<sha256>`). Everything else -
+//! `file:`, `javascript:`, `data:`, UNC paths - is refused before it reaches
+//! the engine.
 
 use std::collections::BTreeMap;
 
@@ -70,13 +75,7 @@ pub(crate) fn validate_ingest_request(input: Value) -> Result<IngestPayload, Str
         }
         _ => return Err("A \"url\" string is required".to_string()),
     };
-    let parsed = Url::parse(&url).map_err(|_| format!("Not a valid URL: {url}"))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(format!(
-            "Refusing {} - only http and https are supported",
-            parsed.scheme()
-        ));
-    }
+    validate_source_url(&url)?;
 
     Ok(IngestPayload {
         url,
@@ -89,6 +88,36 @@ pub(crate) fn validate_ingest_request(input: Value) -> Result<IngestPayload, Str
         video_quality: optional_video_quality(&record)?,
         audio_format: optional_choice(&record, "audioFormat", &["source", "mp3"])?,
     })
+}
+
+/// Accepts http(s), a well-formed magnet and an imported `.torrent` reference.
+///
+/// Magnets go through the same bounded, credential-rejecting parser the
+/// torrent engine uses, so an over-long or malformed link is a 400 here rather
+/// than a failed download later. `moth-torrent-file:` must carry a SHA-256 hex
+/// digest. Every other scheme is refused with the scheme named.
+fn validate_source_url(url: &str) -> Result<(), String> {
+    if moth_core::torrent::parse_magnet_uri(url).is_some() {
+        return Ok(());
+    }
+    if moth_core::torrent::is_imported_torrent_file_uri(url) {
+        return Ok(());
+    }
+    let parsed = Url::parse(url).map_err(|_| format!("Not a valid URL: {url}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(()),
+        "magnet" => Err(
+            "Invalid magnet link - it needs a valid info hash and must not contain credentials"
+                .to_string(),
+        ),
+        "moth-torrent-file" => Err(
+            "Invalid imported torrent file reference - expected moth-torrent-file:<sha256 hex>"
+                .to_string(),
+        ),
+        scheme => Err(format!(
+            "Refusing {scheme} - only http, https, magnet and imported torrent files are supported"
+        )),
+    }
 }
 
 fn optional_string(
@@ -165,6 +194,40 @@ mod tests {
             "javascript:alert(1)",
             "data:text/plain,hi",
             r"\\server\share\file",
+        ] {
+            assert!(
+                validate_ingest_request(json!({ "url": url })).is_err(),
+                "{url} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_magnets_and_imported_torrent_references() {
+        const V1: &str = "0123456789abcdef0123456789abcdef01234567";
+        const V2: &str = "abababababababababababababababababababababababababababababababab";
+        for url in [
+            format!("magnet:?xt=urn:btih:{V1}&dn=Example"),
+            format!("magnet:?xt=urn:btmh:1220{V2}"),
+            format!("moth-torrent-file:{}", "0".repeat(64)),
+        ] {
+            assert!(
+                validate_ingest_request(json!({ "url": url })).is_ok(),
+                "{url} should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_magnets_and_torrent_references() {
+        const V1: &str = "0123456789abcdef0123456789abcdef01234567";
+        for url in [
+            "magnet:?dn=no-hash".to_string(),
+            "magnet:?xt=urn:btih:short".to_string(),
+            format!("magnet://user:pass@?xt=urn:btih:{V1}"),
+            "moth-torrent-file:abc".to_string(),
+            format!("moth-torrent-file:{}z", "0".repeat(64)),
+            format!("magnet:?xt=urn:btih:{V1}&dn={}", "a".repeat(5000)),
         ] {
             assert!(
                 validate_ingest_request(json!({ "url": url })).is_err(),

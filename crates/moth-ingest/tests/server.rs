@@ -333,6 +333,54 @@ async fn agent_api_reports_status_and_round_trips_actions() {
     fixture.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_accepts_magnets_and_still_rejects_javascript() {
+    let fixture = Fixture::start("magnet").await;
+    // A v2-only magnet is accepted by the ingest layer and reaches the engine
+    // as a torrent row; the torrent task then rejects it immediately because
+    // librqbit resolves magnets through their v1 info hash. A v1 magnet would
+    // wait forever for swarm metadata in a test with no peers, which would
+    // also stall the engine shutdown.
+    let magnet = format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32));
+
+    let (status, body) = fixture.post("/ingest", json!({ "url": magnet })).await;
+    assert_eq!(status, 200, "magnet rejected: {body}");
+    let ingest_id = body["id"].as_str().expect("download id").to_string();
+
+    let (status, body) = fixture
+        .post("/api/v1/downloads", json!({ "url": magnet }))
+        .await;
+    assert_eq!(status, 201, "agent magnet rejected: {body}");
+    let agent_id = body["data"]["id"]
+        .as_str()
+        .expect("download id")
+        .to_string();
+
+    let (status, body) = fixture.get("/api/v1/downloads").await;
+    assert_eq!(status, 200);
+    let rows = body["data"].as_array().expect("download list");
+    for id in [&ingest_id, &agent_id] {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == json!(id))
+            .unwrap_or_else(|| panic!("torrent row {id} is listed"));
+        // The public view re-serializes the URL, so colons in the query are
+        // percent-encoded; the info hash is what identifies the magnet.
+        let row_url = row["url"].as_str().expect("row url");
+        assert!(row_url.starts_with("magnet:?"), "{row_url}");
+        assert!(row_url.contains(&"ab".repeat(32)), "{row_url}");
+        assert_eq!(row["contentType"], json!("application/x-bittorrent"));
+    }
+
+    let (status, body) = fixture
+        .post("/ingest", json!({ "url": "javascript:alert(1)" }))
+        .await;
+    assert_eq!(status, 400, "javascript: must stay rejected");
+    assert_eq!(body["ok"], json!(false));
+
+    fixture.finish().await;
+}
+
 #[tokio::test]
 async fn rejects_bodies_over_the_64_kib_cap() {
     let fixture = Fixture::start("body").await;

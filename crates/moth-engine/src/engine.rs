@@ -592,6 +592,74 @@ impl DownloadEngine {
         Ok(self.require_download(id)?)
     }
 
+    /// Sets or clears the per-download upload throttle for a torrent.
+    ///
+    /// Only torrents upload, so every other row is rejected, like the
+    /// TypeScript engine. The value is persisted on the row and read when the
+    /// torrent is added; a running torrent keeps the limit it was added with
+    /// because the torrent session does not re-apply limits to a live torrent.
+    pub fn set_upload_speed_limit(
+        &self,
+        id: &str,
+        bytes_per_second: Option<u64>,
+    ) -> Result<Download, EngineError> {
+        let download = self.require_download(id)?;
+        if !moth_core::torrent::is_torrent_source(&download.url) {
+            return Err(EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "Upload speed limits are only available for torrents",
+            ));
+        }
+        self.patch(
+            id,
+            &DownloadPatch::new().upload_speed_limit(bytes_per_second),
+        )?;
+        self.require_download(id)
+    }
+
+    /// Sets or clears the byte quota for an HTTP download.
+    ///
+    /// Torrents and yt-dlp media transfers do not honor a quota, matching the
+    /// TypeScript engine. The value is persisted on the row; the transfer task
+    /// enforces it the next time it starts, so a running task keeps the quota
+    /// it started with.
+    pub fn set_download_quota(
+        &self,
+        id: &str,
+        quota_bytes: Option<u64>,
+    ) -> Result<Download, EngineError> {
+        let download = self.require_download(id)?;
+        if moth_core::torrent::is_torrent_source(&download.url) {
+            return Err(EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "Download quotas are not supported for torrents yet",
+            ));
+        }
+        if moth_video::is_youtube_page(&download.url) {
+            return Err(EngineError::new(
+                ErrorCode::PreconditionFailed,
+                "Download quotas are not supported for yt-dlp media transfers",
+            ));
+        }
+        self.patch(id, &DownloadPatch::new().quota_bytes(quota_bytes))?;
+        self.require_download(id)
+    }
+
+    /// Overwrites the persisted status of a download.
+    ///
+    /// Low-level escape hatch for the renderer/agent API, mirroring the
+    /// TypeScript engine: it does not start or stop a task, touch the queue or
+    /// emit an event. Prefer `pause`, `resume`, `cancel` or `retry` for
+    /// lifecycle changes.
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+    ) -> Result<Download, EngineError> {
+        self.patch(id, &DownloadPatch::new().status(status))?;
+        self.require_download(id)
+    }
+
     pub fn set_global_speed_limit(&self, bytes_per_second: Option<u64>) -> Result<(), EngineError> {
         let mut limiter = self
             .inner
