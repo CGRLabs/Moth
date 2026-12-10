@@ -206,7 +206,7 @@ pub fn parse_tree_entries(entries: &[Value]) -> ParsedTree {
     }
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)

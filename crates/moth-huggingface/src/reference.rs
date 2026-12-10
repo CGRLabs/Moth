@@ -58,7 +58,7 @@ pub fn is_safe_segment(segment: &str) -> bool {
         })
 }
 
-fn is_hugging_face_host(host: &str) -> bool {
+pub(crate) fn is_hugging_face_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "huggingface.co" || host == "www.huggingface.co"
 }

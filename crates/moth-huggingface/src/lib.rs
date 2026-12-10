@@ -1,14 +1,19 @@
 //! Hugging Face repository metadata: URL parsing, tree inspection, file
-//! classification and batch download requests.
+//! classification, authentication and batch download requests.
 //!
 //! Metadata only - this crate never fetches file bytes and never accepts a
 //! repository agreement on the user's behalf.
 
+pub mod auth;
 pub mod file;
 pub mod inspect;
 pub mod reference;
 pub mod requests;
 
+pub use auth::{
+    HuggingFaceAccessResult, HuggingFaceAuthStatus, HuggingFaceAuthStore, KeyringSecretStore,
+    MemorySecretStore, SecretStore, SecretStoreError, StoredAuth,
+};
 pub use file::{
     FileStorage, Folder, Preset, RepoFile, Shard, infer_quantization, infer_shard, matches_preset,
 };
