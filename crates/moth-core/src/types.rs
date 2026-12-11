@@ -211,6 +211,10 @@ pub struct AddDownloadRequest {
     pub scheduled_start_at: Option<i64>,
     pub connections: Option<u32>,
     pub headers: BTreeMap<String, String>,
+    /// Base64 `.torrent` bytes for an imported file. Only used with a
+    /// BitTorrent source URL; the engine stages it in the managed sidecar.
+    #[serde(default)]
+    pub torrent_metainfo: Option<String>,
 }
 
 /// Everything the UI needs to draw a row.
@@ -224,6 +228,63 @@ pub struct DownloadSnapshot {
     pub chunks_complete: usize,
     pub chunks_total: usize,
     pub chunk_bitmap: Vec<u8>,
+}
+
+/// One file inside a BitTorrent download, for the file-selection UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentFileView {
+    /// Engine file index used by the selection.
+    pub index: usize,
+    /// Relative path inside the torrent, `/`-separated.
+    pub name: String,
+    pub size: u64,
+    /// Verified bytes for this file, when the engine can report them.
+    pub downloaded: u64,
+    /// Whether the persisted selection includes this file.
+    pub wanted: bool,
+    /// 1 for a wanted file, 0 for a skipped one.
+    pub priority: u8,
+}
+
+/// What the app thinks a pasted URL is, before any download starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewKind {
+    Direct,
+    Page,
+    Torrent,
+}
+
+/// Whether a direct HTTP source can be resumed without mixing versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResumeSupport {
+    Safe,
+    Restart,
+    Unknown,
+}
+
+/// The Add-dialog card for one URL. Mirrors the TypeScript
+/// `PreviewDownloadResult`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub kind: PreviewKind,
+    /// Final URL after redirects (the input when nothing redirected).
+    pub final_url: String,
+    pub host: String,
+    /// Suggested filename; a page has no title yet, so it is URL-derived.
+    pub filename: String,
+    /// Total size in bytes, when the server discloses it.
+    pub file_size: Option<u64>,
+    pub content_type: Option<String>,
+    pub accept_ranges: bool,
+    pub resume_support: ResumeSupport,
+    pub category: DownloadCategory,
+    /// True when the probe failed or disclosed nothing; the dialog may still
+    /// queue the URL, it just cannot describe it.
+    pub undetermined: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

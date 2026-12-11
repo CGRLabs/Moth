@@ -2312,6 +2312,7 @@ name = "moth-engine"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "crc32fast",
  "hex",
  "md-5",

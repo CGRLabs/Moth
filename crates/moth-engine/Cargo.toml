@@ -12,6 +12,7 @@ moth-db = { workspace = true }
 moth-net = { workspace = true }
 moth-torrent = { path = "../moth-torrent" }
 moth-video = { path = "../moth-video" }
+base64 = "0.22"
 crc32fast = { workspace = true }
 hex = { workspace = true }
 md-5 = { workspace = true }

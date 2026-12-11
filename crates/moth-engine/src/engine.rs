@@ -16,15 +16,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use moth_core::if_range::select_if_range_validator;
+use moth_core::planner::{PlanOptions, choose_chunk_size, plan_chunks};
 use moth_core::rate_limiter::CompositeRateLimiter;
 use moth_core::{
     AddDownloadRequest, CreateQueuePlanRequest, Download, DownloadCategory, DownloadId,
-    DownloadSnapshot, DownloadStatus, EngineError, EngineStats, ErrorCode, QueuePlan,
-    QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy, TransferSettings,
+    DownloadSnapshot, DownloadStatus, EngineError, EngineStats, ErrorCode, Preview, PreviewKind,
+    QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy,
+    TorrentFileView, TransferSettings,
 };
-use moth_db::{Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
-use moth_net::{CancelToken, HttpClient};
-use moth_torrent::{TorrentEngine, TorrentHandle};
+use moth_db::{ChunkRepository, Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
+use moth_net::{CancelToken, ClientOptions, HeaderValue, HttpClient, ResponseHeaders};
+use moth_torrent::{
+    MAX_METAINFO_BYTES, TorrentEngine, TorrentHandle, parse_metainfo, validate_file_selection,
+};
+use sha2::{Digest, Sha256};
 use moth_video::{
     EnsureHelpersOptions, HttpHelperSource, MediaSubtitleTrack, ProcessDownloadRunner,
     StdProcessRunner,
@@ -44,6 +51,9 @@ use crate::video_task::{
     clear_video_work_directory, resolve_media_page, route_task_source, MediaPageResolution,
     MediaRequestOptions, TaskRoute, VideoContext, VideoControl, VideoTask,
 };
+
+#[path = "preview.rs"]
+mod preview;
 
 /// Events the UI or an agent observes.
 #[derive(Debug, Clone)]
@@ -262,6 +272,33 @@ impl DownloadEngine {
         validate_url(&request.url)?;
         let requested_filename = request.filename.clone();
         let torrent = moth_core::torrent::is_torrent_source(&request.url);
+        let imported_metainfo = match request.torrent_metainfo.as_deref() {
+            Some(encoded) => Some(decode_torrent_metainfo(encoded)?),
+            None => None,
+        };
+        if imported_metainfo.is_some() && !torrent {
+            return Err(precondition(
+                "Imported .torrent data requires a BitTorrent source URL",
+            ));
+        }
+        if moth_core::torrent::is_imported_torrent_file_uri(&request.url)
+            && imported_metainfo.is_none()
+        {
+            return Err(precondition(
+                "The selected .torrent file data is missing; choose the file again",
+            ));
+        }
+        if let Some(bytes) = &imported_metainfo
+            && moth_core::torrent::is_imported_torrent_file_uri(&request.url)
+        {
+            let expected = request.url.rsplit(':').next().unwrap_or_default();
+            let digest = hex::encode(Sha256::digest(bytes));
+            if !expected.eq_ignore_ascii_case(&digest) {
+                return Err(precondition(
+                    "The selected .torrent file failed its integrity check; choose it again",
+                ));
+            }
+        }
         let filename = request
             .filename
             .clone()
@@ -324,9 +361,18 @@ impl DownloadEngine {
             download.content_type = Some("application/x-bittorrent".to_string());
             download.accept_ranges = false;
         }
+        let metainfo_path = match &imported_metainfo {
+            Some(bytes) => Some(stage_torrent_metainfo(&self.settings(), &id, bytes)?),
+            None => None,
+        };
         {
             let db = self.lock_db()?;
-            DownloadRepository::new(&db).insert(&download).map_err(db_error)?;
+            if let Err(error) = DownloadRepository::new(&db).insert(&download) {
+                if let Some(path) = &metainfo_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(db_error(error));
+            }
         }
         if let Some(mut media) = media {
             if media.requested_filename.is_none() {
@@ -861,6 +907,347 @@ impl DownloadEngine {
             DownloadRepository::new(&db).get(id).map_err(db_error)?
         };
         Ok(download.as_ref().map(snapshot_for))
+    }
+
+    // --- torrent files -------------------------------------------------------
+
+    /// Lists the files of a torrent download from its staged metainfo.
+    ///
+    /// `wanted` follows the persisted `torrent_files` selection (`None` = all
+    /// files). Per-file `downloaded` bytes come from a parked torrent when one
+    /// is reachable: a live torrent's handle belongs to its task, and
+    /// `moth-torrent` does not expose per-file progress, so files of a running
+    /// or partially downloaded torrent report 0 until the selection completes.
+    ///
+    /// Returns `Ok(None)` for non-torrent rows and before metainfo is staged
+    /// (for example a magnet that has never resolved).
+    pub fn get_torrent_files(&self, id: &str) -> Result<Option<Vec<TorrentFileView>>, EngineError> {
+        let download = self.require_download(id)?;
+        if !moth_core::torrent::is_torrent_source(&download.url) {
+            return Ok(None);
+        }
+        let Some(metainfo) = self.load_torrent_metainfo(id)? else {
+            return Ok(None);
+        };
+        let progress = self.parked_torrent_progress(id);
+        let complete = download.status == DownloadStatus::Completed
+            || progress.as_ref().is_some_and(|progress| progress.finished);
+        let single_file = metainfo.files.len() == 1;
+        let selected = download.torrent_files.as_deref();
+        Ok(Some(
+            metainfo
+                .files
+                .iter()
+                .map(|file| {
+                    let wanted = selected.is_none_or(|indexes| indexes.contains(&file.index));
+                    let downloaded = if !wanted {
+                        0
+                    } else if complete {
+                        file.length
+                    } else if single_file {
+                        // For a one-file torrent the aggregate verified bytes
+                        // are exactly this file's bytes.
+                        progress
+                            .as_ref()
+                            .map_or(0, |progress| progress.downloaded.min(file.length))
+                    } else {
+                        0
+                    };
+                    TorrentFileView {
+                        index: file.index,
+                        name: file.path.clone(),
+                        size: file.length,
+                        downloaded,
+                        wanted,
+                        priority: u8::from(wanted),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    /// Replaces a torrent's file selection.
+    ///
+    /// The selection is validated against the real file list from the staged
+    /// metainfo (unique, in range, at least one byte) and persisted before it
+    /// is applied. A parked (paused or failed) torrent is updated in place; a
+    /// live torrent keeps running with its old selection and picks the new one
+    /// up on the next start, because the running task owns the handle.
+    pub fn set_torrent_files(&self, id: &str, indexes: &[usize]) -> Result<Download, EngineError> {
+        let download = self.require_download(id)?;
+        if !moth_core::torrent::is_torrent_source(&download.url) {
+            return Err(precondition("File selection is only available for torrents"));
+        }
+        let metainfo = self.load_torrent_metainfo(id)?.ok_or_else(|| {
+            precondition("Torrent metadata is not available yet; let the torrent start once")
+        })?;
+        validate_file_selection(&metainfo.files, indexes)
+            .map_err(|error| EngineError::new(ErrorCode::PreconditionFailed, error.to_string()))?;
+        self.patch(id, &DownloadPatch::new().torrent_files(Some(indexes)))?;
+
+        // Apply to a parked torrent when one is reachable. `set_files` is
+        // async, so the update runs in the background; the persisted selection
+        // is authoritative and is re-applied when the torrent restarts.
+        if !self.running().contains_key(id) {
+            let parked = self
+                .inner
+                .parked
+                .lock()
+                .ok()
+                .and_then(|parked| parked.get(id).cloned());
+            if let Some(handle) = parked {
+                let files = indexes.to_vec();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        if let Err(error) = handle.set_files(&files).await {
+                            warn!(error = %error, "Could not apply the torrent file selection");
+                        }
+                    });
+                }
+            }
+        }
+        self.require_download(id)
+    }
+
+    // --- URL refresh and preview --------------------------------------------
+
+    /// Replaces an expired direct-download URL (the TypeScript
+    /// `refreshDownloadUrl`).
+    ///
+    /// Progress survives only when the new response still describes the same
+    /// bytes: the same size, range support, and the same strong
+    /// ETag/Last-Modified validator. Otherwise the partial file and the chunk
+    /// map are discarded *before* the row is repointed, so a crash can never
+    /// leave the new URL paired with bytes or chunks from the old one. The
+    /// download is re-queued afterwards.
+    pub async fn refresh_download_url(
+        &self,
+        id: &str,
+        raw_url: &str,
+    ) -> Result<Download, EngineError> {
+        let download = self.require_download(id)?;
+        if moth_core::torrent::is_torrent_source(&download.url) {
+            return Err(precondition(
+                "Torrent downloads must be retried from their original magnet link",
+            ));
+        }
+        if !matches!(
+            download.status,
+            DownloadStatus::Failed | DownloadStatus::Paused
+        ) {
+            return Err(precondition(
+                "A download link can only be replaced while the download is paused or failed",
+            ));
+        }
+        let has_media_request = self
+            .inner
+            .media_requests
+            .lock()
+            .map(|pending| pending.contains_key(id))
+            .unwrap_or(false);
+        if has_media_request || moth_video::is_youtube_page(&download.url) {
+            return Err(precondition(
+                "Media-page downloads refresh from their source page using Retry",
+            ));
+        }
+
+        let mut next = url::Url::parse(raw_url.trim())
+            .map_err(|_| precondition("Replacement URL is invalid"))?;
+        if next.scheme() != "http" && next.scheme() != "https" {
+            return Err(precondition("Replacement URL must use http or https"));
+        }
+        next.set_fragment(None);
+        let next_url = next.to_string();
+
+        let mut headers = download.headers.clone();
+        let same_origin = url::Url::parse(&download.url)
+            .map(|old| old.origin() == next.origin())
+            .unwrap_or(false);
+        if !same_origin {
+            headers.retain(|name, _| !is_credential_header(name));
+        }
+
+        let metadata = self
+            .inner
+            .http
+            .probe(
+                &next_url,
+                ClientOptions {
+                    headers: request_headers(&headers),
+                    ..ClientOptions::default()
+                },
+            )
+            .await?;
+
+        let old_validator = select_if_range_validator(
+            download.etag.as_deref(),
+            download.last_modified.as_deref(),
+        )
+        .value;
+        let new_validator = select_if_range_validator(
+            metadata.etag.as_deref(),
+            metadata.last_modified.as_deref(),
+        )
+        .value;
+        let kept_progress = download.file_size > 0
+            && metadata.size == Some(download.file_size)
+            && metadata.accept_ranges
+            && old_validator.is_some()
+            && old_validator == new_validator;
+
+        if !kept_progress {
+            // Discard the old bytes and map *before* the row can point at the
+            // new URL; the reverse order would pair new metadata with old data.
+            if !download.temp_path.is_empty() {
+                match tokio::fs::remove_file(&download.temp_path).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => warn!(id, %error, "Could not delete the old partial file"),
+                }
+            }
+            {
+                let db = self.lock_db()?;
+                ChunkRepository::new(&db)
+                    .invalidate_all(id)
+                    .map_err(db_error)?;
+            }
+        }
+
+        self.patch(
+            id,
+            &DownloadPatch::new()
+                .url(&next_url)
+                .final_url(Some(&metadata.final_url))
+                .file_size(metadata.size.unwrap_or(0))
+                .accept_ranges(metadata.accept_ranges)
+                .etag(metadata.etag.as_deref())
+                .last_modified(metadata.last_modified.as_deref())
+                .content_type(metadata.content_type.as_deref())
+                .headers(&headers)
+                .downloaded_bytes(if kept_progress {
+                    download.downloaded_bytes
+                } else {
+                    0
+                })
+                .computed_checksum(if kept_progress {
+                    download.computed_checksum.as_deref()
+                } else {
+                    None
+                })
+                .status(DownloadStatus::Paused)
+                .retry_count(0)
+                .error(None, None),
+        )?;
+
+        if !kept_progress {
+            self.replan_chunks(
+                id,
+                metadata.size.unwrap_or(0),
+                metadata.accept_ranges,
+            )?;
+        }
+
+        self.retry(id)
+    }
+
+    /// Classifies a URL for the Add dialog and, for direct files, probes its
+    /// metadata. Media pages are only classified: resolving a stream needs the
+    /// media helpers and happens after Add.
+    ///
+    /// Only an invalid or non-http(s) URL is an error; a failed probe becomes
+    /// an `undetermined` preview so the dialog can still queue the URL.
+    pub async fn preview(&self, url: &str) -> Result<Preview, EngineError> {
+        let trimmed = url.trim();
+        let kind = preview::classify_url(trimmed);
+        if kind == PreviewKind::Torrent {
+            return Ok(preview::torrent_preview(trimmed, &preview::host_of(trimmed)));
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| precondition("Not a valid http(s) URL"))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(precondition("Only http and https URLs are supported"));
+        }
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let options = ClientOptions::default().with_timeout(Duration::from_secs(10));
+        if kind == PreviewKind::Page {
+            // A known media host is a page by definition: never spend a request.
+            if preview::is_known_page_host(&host) {
+                return Ok(preview::page_preview(trimmed, &host));
+            }
+            // An extension-less URL is the ambiguous case URL text cannot
+            // settle: `/download/pc/` may redirect to an installer. One ranged
+            // request decides from the response the server actually sent.
+            match self.inner.http.probe_range(trimmed, options).await {
+                Ok(metadata)
+                    if preview::classify_probed_response(&metadata)
+                        == preview::ProbedSourceKind::DirectFile =>
+                {
+                    Ok(preview::direct_preview(&metadata, &host))
+                }
+                _ => Ok(preview::page_preview(trimmed, &host)),
+            }
+        } else {
+            match self.inner.http.probe(trimmed, options).await {
+                Ok(metadata) => Ok(preview::direct_preview(&metadata, &host)),
+                Err(_) => Ok(preview::undetermined_preview(trimmed, &host, kind)),
+            }
+        }
+    }
+
+    // --- torrent files internals --------------------------------------------
+
+    /// Parses the staged metainfo sidecar, if it exists.
+    fn load_torrent_metainfo(
+        &self,
+        id: &str,
+    ) -> Result<Option<moth_torrent::TorrentMetainfo>, EngineError> {
+        let path = torrent_metainfo_path(&self.settings(), id);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        parse_metainfo(&bytes).map(Some).map_err(|error| {
+            EngineError::new(
+                ErrorCode::PreconditionFailed,
+                format!("Staged torrent metainfo is invalid: {error}"),
+            )
+        })
+    }
+
+    /// Progress of a stopped torrent, when its handle is parked.
+    fn parked_torrent_progress(&self, id: &str) -> Option<moth_torrent::TorrentProgress> {
+        let parked = self.inner.parked.lock().ok()?;
+        parked.get(id).map(TorrentHandle::progress)
+    }
+
+    /// Rebuilds the chunk map after a URL changed and old progress was lost.
+    fn replan_chunks(
+        &self,
+        id: &str,
+        file_size: u64,
+        accept_ranges: bool,
+    ) -> Result<(), EngineError> {
+        if file_size == 0 {
+            return Ok(());
+        }
+        let chunk_size = if accept_ranges {
+            choose_chunk_size(file_size, Some(self.settings().chunk_size))
+        } else {
+            file_size
+        };
+        let chunks = plan_chunks(&PlanOptions {
+            download_id: id.to_string(),
+            file_size,
+            desired_chunk_size: Some(chunk_size),
+            max_chunks: None,
+            now: None,
+        })?;
+        let db = self.lock_db()?;
+        ChunkRepository::new(&db)
+            .replace_all(id, &chunks)
+            .map_err(db_error)?;
+        Ok(())
     }
 
     pub fn is_active(&self, id: &str) -> bool {
@@ -1729,6 +2116,98 @@ async fn remove_path(path: &str) -> std::io::Result<()> {
 
 fn db_error(error: moth_db::DbError) -> EngineError {
     EngineError::new(ErrorCode::Internal, error.to_string())
+}
+
+fn precondition(message: &str) -> EngineError {
+    EngineError::new(ErrorCode::PreconditionFailed, message)
+}
+
+/// Decodes and validates the base64 `.torrent` payload of an add request.
+///
+/// The decoded size is bounded by [`MAX_METAINFO_BYTES`] and the bytes must be
+/// valid metainfo. Rejecting non-canonical base64 keeps the imported file and
+/// the digest in its URI describing exactly the same bytes.
+fn decode_torrent_metainfo(encoded: &str) -> Result<Vec<u8>, EngineError> {
+    let max_encoded = MAX_METAINFO_BYTES.div_ceil(3) * 4 + 4;
+    if encoded.len() > max_encoded {
+        return Err(precondition(
+            "The selected .torrent file exceeds the 8 MiB size limit",
+        ));
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bytes = engine
+        .decode(encoded)
+        .map_err(|_| precondition("The selected .torrent file data is malformed"))?;
+    if bytes.is_empty() || bytes.len() > MAX_METAINFO_BYTES {
+        return Err(precondition(
+            "The selected .torrent file exceeds the 8 MiB size limit",
+        ));
+    }
+    if engine.encode(&bytes) != encoded {
+        return Err(precondition(
+            "The selected .torrent file data is malformed",
+        ));
+    }
+    parse_metainfo(&bytes).map_err(|error| {
+        EngineError::new(
+            ErrorCode::PreconditionFailed,
+            format!("The selected .torrent file is invalid: {error}"),
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Writes the managed metainfo sidecar the torrent task loads.
+///
+/// The write is atomic (temporary file then rename) so a crash cannot leave a
+/// partial `.torrent` that a resume would parse as corrupt.
+fn stage_torrent_metainfo(
+    settings: &TransferSettings,
+    id: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, EngineError> {
+    let path = torrent_metainfo_path(settings, id);
+    let Some(parent) = path.parent() else {
+        return Err(EngineError::new(
+            ErrorCode::Internal,
+            "Torrent metainfo path has no parent directory",
+        ));
+    };
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".{id}.torrent.tmp"));
+    std::fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(path)
+}
+
+/// Whether a header carries credentials or origin context that must not be
+/// forwarded to a different origin.
+fn is_credential_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "cookie" | "proxy-authorization" | "referer" | "origin"
+    )
+}
+
+/// Converts persisted headers into the HTTP client's map, skipping values that
+/// are not valid header names/values.
+fn request_headers(headers: &std::collections::BTreeMap<String, String>) -> ResponseHeaders {
+    let mut map = ResponseHeaders::new();
+    for (name, value) in headers {
+        let Ok(header_name) = moth_net::Header::from_bytes(name.as_bytes()) else {
+            warn!(header = %name, "Ignoring an invalid request header name");
+            continue;
+        };
+        let Ok(header_value) = HeaderValue::from_str(value) else {
+            warn!(header = %name, "Ignoring an invalid request header value");
+            continue;
+        };
+        map.insert(header_name, header_value);
+    }
+    map
 }
 
 fn now_ms() -> i64 {
