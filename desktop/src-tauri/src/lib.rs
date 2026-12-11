@@ -20,7 +20,6 @@ use moth_db::{
     Database, DownloadPatch, DownloadRepository, QueuePlanRepository, SettingsRepository,
 };
 use moth_engine::checksum::{digest_matches, hash_bytes, hash_file};
-use moth_engine::torrent_task::{torrent_download_dir, torrent_metainfo_path};
 use moth_engine::{DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport};
 use moth_huggingface::{
     hugging_face_download_requests, inspect as inspect_hugging_face, parse_repo_url, repo_url,
@@ -30,7 +29,7 @@ use moth_media_service::{
     MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
 };
 use moth_net::{ClientOptions, FileRequest, Header, HeaderValue, HttpClient};
-use moth_torrent::{parse_metainfo, MAX_METAINFO_BYTES};
+use moth_torrent::MAX_METAINFO_BYTES;
 use moth_video::{AudioOutputFormat, EnsureHelpersOptions, VideoCaptureFormat};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -598,21 +597,11 @@ async fn dispatch(
             }
         }
 
-        "moth:download:add" | "moth:download:stage" => {
-            // The renderer may send null for optional map fields; the Rust
-            // request type wants an absent field or a real map.
-            let mut args = args;
-            if args.get("headers").is_some_and(Value::is_null) {
-                if let Some(object) = args.as_object_mut() {
-                    object.remove("headers");
-                }
-            }
+        "moth:download:add" => {
             // A requested media shape (format/quality/audio/subtitles) routes
             // through the video pipeline; a plain URL keeps the direct path.
             let media = media_options_from(&args);
-            let request: AddDownloadRequest = serde_json::from_value(args).map_err(|error| {
-                invalid_argument(format!("Invalid addDownload request: {error}"))
-            })?;
+            let request = add_request_from(args)?;
             let download = match media {
                 Some(options) => state
                     .engine
@@ -620,6 +609,19 @@ async fn dispatch(
                     .map_err(engine_error)?,
                 None => state.engine.add(request).map_err(engine_error)?,
             };
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            Ok(json!({
+                "id": download.id,
+                "filename": download.filename,
+                "fileSize": download.file_size,
+                "acceptRanges": download.accept_ranges
+            }))
+        }
+
+        "moth:download:stage" => {
+            let request = add_request_from(args)?;
+            let download = state.engine.stage_download(request).map_err(engine_error)?;
             emit_download(app, &download);
             emit_stats(app, &state.engine);
             Ok(json!({
@@ -844,19 +846,57 @@ async fn dispatch(
             Ok(Value::Null)
         }
 
-        "moth:download:refreshUrl" => Err(unavailable(
-            "Refreshing a download URL needs DownloadEngine::refresh_url, which this engine build does not expose",
-        )),
+        "moth:download:refreshUrl" => {
+            let id = arg_id(&args)?;
+            let url = arg_str(&args, "url")?;
+            let download = state
+                .engine
+                .refresh_download_url(&id, &url)
+                .await
+                .map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            // The engine does not report its internal decision; retained
+            // bytes are the observable evidence that progress was kept.
+            let kept_progress = download.downloaded_bytes > 0;
+            Ok(json!({
+                "download": to_value(&download)?,
+                "keptProgress": kept_progress
+            }))
+        }
 
-        "moth:download:startReview"
-        | "moth:download:reviewRequest"
-        | "moth:download:configureReview" => Err(unavailable(
-            "Review downloads are not implemented by the Rust engine yet; add the download directly",
-        )),
+        "moth:download:startReview" => {
+            let id = arg_id(&args)?;
+            let download = state
+                .engine
+                .start_review_download(&id)
+                .await
+                .map_err(engine_error)?;
+            emit_download(app, &download);
+            emit_stats(app, &state.engine);
+            to_value(&download)
+        }
 
-        "moth:download:preview" => Err(unavailable(
-            "URL preview needs the source classifier and probe pipeline, which the Tauri shell does not wire yet",
-        )),
+        "moth:download:reviewRequest" => {
+            let id = arg_id(&args)?;
+            to_value(&state.engine.get_review_request(&id).map_err(engine_error)?)
+        }
+
+        "moth:download:configureReview" => {
+            let id = arg_id(&args)?;
+            let request = add_request_from(args.get("request").cloned().unwrap_or(Value::Null))?;
+            let download = state
+                .engine
+                .configure_review(&id, request)
+                .map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        "moth:download:preview" => {
+            let url = arg_str(&args, "url")?;
+            to_value(&state.engine.preview(&url).await.map_err(engine_error)?)
+        }
 
         // --- media previews --------------------------------------------------
         "moth:media:playlistPreview" => Err(unavailable(
@@ -1315,6 +1355,18 @@ fn arg_usize_array(args: &Value, key: &str) -> Result<Vec<usize>, Value> {
         .collect()
 }
 
+/// Parses a renderer add request. The renderer may send null for optional map
+/// fields; the Rust request type wants an absent field or a real map.
+fn add_request_from(mut args: Value) -> Result<AddDownloadRequest, Value> {
+    if args.get("headers").is_some_and(Value::is_null)
+        && let Some(object) = args.as_object_mut()
+    {
+        object.remove("headers");
+    }
+    serde_json::from_value(args)
+        .map_err(|error| invalid_argument(format!("Invalid addDownload request: {error}")))
+}
+
 fn hugging_face_enabled(state: &AppState) -> bool {
     state
         .settings
@@ -1429,47 +1481,18 @@ async fn torrent_files(state: &AppState, args: &Value) -> Result<Value, Value> {
         .get_snapshot(&id)
         .map_err(engine_error)?
         .ok_or_else(|| invalid_argument("Unknown download"))?;
-    let download = snapshot.download;
-    if !moth_core::torrent::is_torrent_source(&download.url) {
+    if !moth_core::torrent::is_torrent_source(&snapshot.download.url) {
         return Err(invalid_argument("Not a BitTorrent download"));
     }
-    let settings = state.engine.settings();
-    let bytes = match tokio::fs::read(torrent_metainfo_path(&settings, &id)).await {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(Value::Null),
-    };
-    let metainfo =
-        parse_metainfo(&bytes).map_err(|error| invalid_argument(error.to_string()))?;
-    let data_dir = torrent_download_dir(&settings, &id);
-    let selection = download.torrent_files.clone();
-    let mut files = Vec::with_capacity(metainfo.files.len());
-    for file in &metainfo.files {
-        let wanted = selection
-            .as_ref()
-            .map_or(true, |indexes| indexes.contains(&file.index));
-        let downloaded = if file.padding {
-            0
-        } else {
-            tokio::fs::metadata(data_dir.join(file.path.as_str()))
-                .await
-                .map(|metadata| metadata.len().min(file.length))
-                .unwrap_or(0)
-        };
-        files.push(json!({
-            "index": file.index,
-            "name": file.path,
-            "size": file.length,
-            "downloaded": downloaded,
-            "wanted": wanted,
-            "priority": 0
-        }));
+    match state.engine.get_torrent_files(&id).map_err(engine_error)? {
+        Some(files) => to_value(&files),
+        None => Ok(Value::Null),
     }
-    Ok(Value::Array(files))
 }
 
-/// Persists a new file selection. Only a paused torrent accepts one: the
-/// running task keeps the selection it was started with, and the next start
-/// reads the saved one.
+/// Persists a new file selection. Only a paused torrent accepts one from the
+/// UI: the running task keeps the selection it was started with, and the next
+/// start reads the saved one.
 async fn torrent_set_files(state: &AppState, args: &Value) -> Result<Value, Value> {
     let id = arg_id(args)?;
     let indexes = arg_usize_array(args, "indexes")?;
@@ -1490,33 +1513,10 @@ async fn torrent_set_files(state: &AppState, args: &Value) -> Result<Value, Valu
             "Pause the torrent before changing its file selection; a running torrent keeps the selection it started with",
         ));
     }
-    let settings = state.engine.settings();
-    let bytes = tokio::fs::read(torrent_metainfo_path(&settings, &id))
-        .await
-        .map_err(|_| {
-            invalid_argument(
-                "Torrent metadata is not available yet; start the torrent once to fetch it",
-            )
-        })?;
-    let metainfo =
-        parse_metainfo(&bytes).map_err(|error| invalid_argument(error.to_string()))?;
-    moth_torrent::validate_file_selection(&metainfo.files, &indexes)
-        .map_err(|error| invalid_argument(error.to_string()))?;
-    {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| internal("Database lock poisoned"))?;
-        DownloadRepository::new(&db)
-            .update(&id, &DownloadPatch::new().torrent_files(Some(&indexes)))
-            .map_err(db_error)?;
-    }
     let updated = state
         .engine
-        .get_snapshot(&id)
-        .map_err(engine_error)?
-        .map(|snapshot| snapshot.download)
-        .ok_or_else(|| invalid_argument("Unknown download"))?;
+        .set_torrent_files(&id, &indexes)
+        .map_err(engine_error)?;
     to_value(&updated)
 }
 

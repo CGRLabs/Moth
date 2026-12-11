@@ -21,10 +21,10 @@ use moth_core::if_range::select_if_range_validator;
 use moth_core::planner::{PlanOptions, choose_chunk_size, plan_chunks};
 use moth_core::rate_limiter::CompositeRateLimiter;
 use moth_core::{
-    AddDownloadRequest, CreateQueuePlanRequest, Download, DownloadCategory, DownloadId,
-    DownloadSnapshot, DownloadStatus, EngineError, EngineStats, ErrorCode, Preview, PreviewKind,
-    QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy,
-    TorrentFileView, TransferSettings,
+    AddDownloadRequest, ChecksumAlgorithm, ChecksumSpec, CreateQueuePlanRequest, Download,
+    DownloadCategory, DownloadId, DownloadSnapshot, DownloadStatus, EngineError, EngineStats,
+    ErrorCode, Preview, PreviewKind, QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus,
+    QueuePlanStrategy, TorrentFileView, TransferSettings,
 };
 use moth_db::{ChunkRepository, Database, DownloadPatch, DownloadRepository, QueuePlanRepository};
 use moth_net::{CancelToken, ClientOptions, HeaderValue, HttpClient, ResponseHeaders};
@@ -42,7 +42,8 @@ use tracing::{info, warn};
 
 use crate::recovery::{run_recovery, verify_against_disk, RecoveryOptions, RecoveryReport};
 use crate::task::{
-    filename_from_url, sanitize_filename, DownloadTask, TaskContext, TaskEvent, TaskProgress,
+    category_for, filename_from_content_disposition, filename_from_url, sanitize_filename,
+    DownloadTask, TaskContext, TaskEvent, TaskProgress,
 };
 use crate::torrent_task::{
     torrent_download_dir, torrent_metainfo_path, TorrentContext, TorrentControl,
@@ -119,6 +120,9 @@ struct EngineInner {
     /// Media choices for rows added through `add_media`, kept until the row
     /// completes or is removed so a resume/retry reuses them.
     media_requests: StdMutex<HashMap<DownloadId, PendingMedia>>,
+    /// In-flight review lookups, so `start_review_download` can wait for the
+    /// probe the stage began. Removed by the lookup task itself when it ends.
+    review_lookups: StdMutex<HashMap<DownloadId, tokio::task::JoinHandle<()>>>,
     /// yt-dlp/FFmpeg helper configuration; set by the desktop shell.
     video_options: StdMutex<Option<EnsureHelpersOptions>>,
 }
@@ -157,6 +161,7 @@ impl DownloadEngine {
             torrent: Arc::new(AsyncMutex::new(None)),
             parked: Arc::new(StdMutex::new(HashMap::new())),
             media_requests: StdMutex::new(HashMap::new()),
+            review_lookups: StdMutex::new(HashMap::new()),
             video_options: StdMutex::new(None),
         });
 
@@ -227,6 +232,22 @@ impl DownloadEngine {
         for id in ids {
             self.enqueue(&id)?;
         }
+        // Review rows never transfer, but their link lookup may never have
+        // finished before the app closed. Re-run it: the row deliberately stays
+        // in Review until the user starts or configures it.
+        let review_ids: Vec<DownloadId> = {
+            let db = self.lock_db()?;
+            DownloadRepository::new(&db)
+                .list()
+                .map_err(db_error)?
+                .into_iter()
+                .filter(|download| download.status == DownloadStatus::Review)
+                .map(|download| download.id)
+                .collect()
+        };
+        for id in review_ids {
+            self.spawn_review_lookup(&id);
+        }
         // Apply transitions that came due while the app was closed before the
         // periodic ticker takes over.
         self.tick_queue_plans();
@@ -253,6 +274,313 @@ impl DownloadEngine {
         options: MediaRequestOptions,
     ) -> Result<Download, EngineError> {
         self.insert_download(request, Some(options))
+    }
+
+    // --- review queue --------------------------------------------------------
+
+    /// Adds a download that waits for review before any bytes move.
+    ///
+    /// The row is persisted with [`DownloadStatus::Review`] and is never
+    /// enqueued; a background lookup fills in the server's metadata. For a
+    /// torrent (or magnet) the `.torrent` sidecar is staged exactly like
+    /// [`Self::add`], so starting the review later needs no re-import.
+    pub fn stage_download(&self, request: AddDownloadRequest) -> Result<Download, EngineError> {
+        validate_url(&request.url)?;
+        let torrent = moth_core::torrent::is_torrent_source(&request.url);
+        let imported_metainfo = match request.torrent_metainfo.as_deref() {
+            Some(encoded) => Some(decode_torrent_metainfo(encoded)?),
+            None => None,
+        };
+        if imported_metainfo.is_some() && !torrent {
+            return Err(precondition(
+                "Imported .torrent data requires a BitTorrent source URL",
+            ));
+        }
+        if moth_core::torrent::is_imported_torrent_file_uri(&request.url)
+            && imported_metainfo.is_none()
+        {
+            return Err(precondition(
+                "The selected .torrent file data is missing; choose the file again",
+            ));
+        }
+        if let Some(bytes) = &imported_metainfo
+            && moth_core::torrent::is_imported_torrent_file_uri(&request.url)
+        {
+            let expected = request.url.rsplit(':').next().unwrap_or_default();
+            let digest = hex::encode(Sha256::digest(bytes));
+            if !expected.eq_ignore_ascii_case(&digest) {
+                return Err(precondition(
+                    "The selected .torrent file failed its integrity check; choose it again",
+                ));
+            }
+        }
+        let settings = self.settings();
+        let filename = request
+            .filename
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                if torrent {
+                    torrent_filename(&request.url)
+                } else {
+                    filename_from_url(&request.url)
+                }
+            });
+        let now = now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let priority = self.next_priority()?;
+        let mut download = Download {
+            id: id.clone(),
+            url: request.url,
+            final_url: None,
+            filename,
+            temp_path: String::new(),
+            final_path: None,
+            file_size: 0,
+            accept_ranges: false,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+            category: request.category.unwrap_or(DownloadCategory::Other),
+            status: DownloadStatus::Review,
+            downloaded_bytes: 0,
+            expected_checksum: request.expected_checksum.map(|value| ChecksumSpec {
+                algorithm: request
+                    .checksum_algorithm
+                    .unwrap_or(ChecksumAlgorithm::Sha256),
+                value,
+            }),
+            computed_checksum: None,
+            priority,
+            retry_count: 0,
+            max_retries: settings.max_retries,
+            error_code: None,
+            error_message: None,
+            speed_limit: request.speed_limit,
+            upload_speed_limit: request.upload_speed_limit,
+            torrent_files: request.torrent_files,
+            quota_bytes: None,
+            scheduled_start_at: request.scheduled_start_at,
+            connections: request.connections,
+            headers: request.headers,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            completed_at: None,
+        };
+        if torrent {
+            // Keep the sidecar directory staged, exactly like a queued
+            // torrent, but never start the engine.
+            download.temp_path = torrent_download_dir(&settings, &id)
+                .to_string_lossy()
+                .into_owned();
+            download.content_type = Some("application/x-bittorrent".to_string());
+            download.accept_ranges = false;
+        }
+        let metainfo_path = match &imported_metainfo {
+            Some(bytes) => Some(stage_torrent_metainfo(&settings, &id, bytes)?),
+            None => None,
+        };
+        {
+            let db = self.lock_db()?;
+            if let Err(error) = DownloadRepository::new(&db).insert(&download) {
+                if let Some(path) = &metainfo_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(db_error(error));
+            }
+        }
+        self.emit_status(&id, DownloadStatus::Review);
+        self.spawn_review_lookup(&id);
+        Ok(download)
+    }
+
+    /// Rebuilds the add request for a row awaiting review.
+    ///
+    /// The persisted row cannot represent every field of the TypeScript
+    /// request: the media shape (`format`, `videoQuality`, `audioFormat`,
+    /// `subtitleLanguages`, `namingTemplate`, `embedMetadata`), `sourceKind`,
+    /// an explicitly requested `destination` (only the resolved path is
+    /// stored) and the imported `.torrent` payload (the staged sidecar is
+    /// authoritative) are not returned. Callers re-apply their own defaults.
+    pub fn get_review_request(&self, id: &str) -> Result<AddDownloadRequest, EngineError> {
+        let download = self.require_download(id)?;
+        if download.status != DownloadStatus::Review {
+            return Err(precondition("This download is no longer awaiting review"));
+        }
+        let torrent = moth_core::torrent::is_torrent_source(&download.url);
+        Ok(AddDownloadRequest {
+            url: download.url,
+            filename: (!download.filename.is_empty()).then_some(download.filename),
+            category: Some(download.category),
+            destination: None,
+            expected_checksum: download
+                .expected_checksum
+                .as_ref()
+                .map(|spec| spec.value.clone()),
+            checksum_algorithm: download.expected_checksum.as_ref().map(|spec| spec.algorithm),
+            speed_limit: download.speed_limit,
+            upload_speed_limit: download.upload_speed_limit,
+            torrent_files: download.torrent_files,
+            scheduled_start_at: download.scheduled_start_at,
+            connections: if torrent { None } else { download.connections },
+            headers: download.headers,
+            torrent_metainfo: None,
+        })
+    }
+
+    /// Updates a row that is still awaiting review. The source URL cannot
+    /// change here: configure edits the request, it does not re-identify it.
+    ///
+    /// `torrent_metainfo` is rejected because an imported payload is staged by
+    /// [`Self::stage_download`]. `torrent_files: None` means "keep the current
+    /// selection": the Rust request cannot distinguish an absent field from an
+    /// explicit null, so a selection is never cleared here.
+    pub fn configure_review(
+        &self,
+        id: &str,
+        request: AddDownloadRequest,
+    ) -> Result<Download, EngineError> {
+        let current = self.require_download(id)?;
+        if current.status != DownloadStatus::Review || request.url != current.url {
+            return Err(precondition(
+                "Only a download awaiting review can be configured, and its source link cannot be changed here",
+            ));
+        }
+        let torrent = moth_core::torrent::is_torrent_source(&current.url);
+        if request.torrent_metainfo.is_some() {
+            return Err(precondition(
+                "Imported .torrent data cannot be changed during review; stage the file again",
+            ));
+        }
+        if torrent
+            && (request.destination.is_some()
+                || request.expected_checksum.is_some()
+                || request.checksum_algorithm.is_some()
+                || request.connections.is_some()
+                || !request.headers.is_empty())
+        {
+            return Err(precondition(
+                "Destinations, custom headers, checksums and connection counts are not supported for torrents",
+            ));
+        }
+        let AddDownloadRequest {
+            filename,
+            category,
+            expected_checksum,
+            checksum_algorithm,
+            speed_limit,
+            upload_speed_limit,
+            torrent_files,
+            scheduled_start_at,
+            connections,
+            headers: request_headers_map,
+            ..
+        } = request;
+        let mut headers = current.headers.clone();
+        headers.extend(request_headers_map);
+        let expected_checksum = expected_checksum.map(|value| ChecksumSpec {
+            algorithm: checksum_algorithm.unwrap_or(ChecksumAlgorithm::Sha256),
+            value,
+        });
+        let mut patch = DownloadPatch::new()
+            .category(category.unwrap_or(current.category))
+            .expected_checksum(expected_checksum.as_ref())
+            .speed_limit(speed_limit)
+            .upload_speed_limit(upload_speed_limit)
+            .scheduled_start_at(scheduled_start_at)
+            .headers(&headers)
+            .connections(if torrent {
+                None
+            } else {
+                Some(
+                    connections
+                        .unwrap_or_else(|| self.settings().default_connections),
+                )
+            })
+            .status(DownloadStatus::Review)
+            .error(None, None);
+        if let Some(filename) = filename.filter(|name| !name.is_empty()) {
+            patch = patch.filename(&filename);
+        }
+        if let Some(files) = torrent_files {
+            patch = patch.torrent_files(Some(&files));
+        }
+        self.patch(id, &patch)?;
+        let updated = self.require_download(id)?;
+        self.emit_status(id, DownloadStatus::Review);
+        Ok(updated)
+    }
+
+    /// Leaves review: waits for the lookup the stage began, then queues the
+    /// row (or schedules it when its start time is in the future) and pumps.
+    pub async fn start_review_download(&self, id: &str) -> Result<Download, EngineError> {
+        let download = self.require_download(id)?;
+        if download.status != DownloadStatus::Review {
+            return Err(precondition("This download is no longer awaiting review"));
+        }
+        // Never hold the lookup map guard across the await.
+        let lookup = self
+            .inner
+            .review_lookups
+            .lock()
+            .ok()
+            .and_then(|mut lookups| lookups.remove(id));
+        if let Some(lookup) = lookup {
+            let _ = lookup.await;
+        }
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return self.require_download(id);
+        }
+        let latest = self.require_download(id)?;
+        if latest.status != DownloadStatus::Review {
+            return Ok(latest);
+        }
+        // A successful lookup fills the size and range support, which makes
+        // the transfer task skip its own probe - and that probe is what would
+        // otherwise resolve the destination paths. Resolve them here (never
+        // while holding a database guard) so starting from review cannot open
+        // an empty path.
+        if !moth_core::torrent::is_torrent_source(&latest.url) && latest.temp_path.is_empty() {
+            let (final_path, temp_path) =
+                crate::task::resolve_destination(&self.settings(), latest.category, &latest.filename)
+                    .await?;
+            self.patch(
+                id,
+                &DownloadPatch::new()
+                    .final_path(Some(&final_path))
+                    .temp_path(&temp_path),
+            )?;
+        }
+        let status = if latest.scheduled_start_at.is_some_and(|at| at > now_ms()) {
+            DownloadStatus::Scheduled
+        } else {
+            DownloadStatus::Queued
+        };
+        self.patch(id, &DownloadPatch::new().status(status).error(None, None))?;
+        if status == DownloadStatus::Queued {
+            self.enqueue(id)?;
+            self.pump();
+        }
+        self.emit_status(id, status);
+        self.require_download(id)
+    }
+
+    /// Runs (or waits for) the review lookup of one row. The row stays in
+    /// Review whether the probe succeeded or failed; a failure is recorded in
+    /// the row's error fields.
+    pub async fn run_review_lookup(&self, id: &str) -> Result<(), EngineError> {
+        let lookup = self
+            .inner
+            .review_lookups
+            .lock()
+            .ok()
+            .and_then(|mut lookups| lookups.remove(id));
+        if let Some(lookup) = lookup {
+            let _ = lookup.await;
+            return Ok(());
+        }
+        self.lookup_review_download(id).await
     }
 
     /// Configures where the yt-dlp/FFmpeg helpers live and which versions are
@@ -1364,6 +1692,128 @@ impl DownloadEngine {
     fn emit_queue_plans_changed(&self) {
         if let Ok(plans) = self.list_queue_plans() {
             let _ = self.inner.events.send(EngineEvent::QueuePlansChanged(plans));
+        }
+    }
+
+    fn emit_status(&self, id: &str, status: DownloadStatus) {
+        let _ = self.inner.events.send(EngineEvent::Status {
+            id: id.to_string(),
+            status,
+        });
+    }
+
+    /// Spawns the background lookup for a staged row, at most one per row.
+    fn spawn_review_lookup(&self, id: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Called outside a runtime (for example a sync CLI helper): the
+            // lookup waits for the next explicit `run_review_lookup`.
+            return;
+        };
+        let Ok(mut lookups) = self.inner.review_lookups.lock() else {
+            return;
+        };
+        if lookups.contains_key(id) {
+            return;
+        }
+        let engine = self.clone();
+        let task_id = id.to_string();
+        let handle = runtime.spawn({
+            let engine = engine.clone();
+            let task_id = task_id.clone();
+            async move {
+                let _ = engine.lookup_review_download(&task_id).await;
+                if let Ok(mut lookups) = engine.inner.review_lookups.lock() {
+                    lookups.remove(&task_id);
+                }
+            }
+        });
+        lookups.insert(task_id, handle);
+    }
+
+    /// Probes a staged row and records what the server said.
+    ///
+    /// Classification uses the same rules as the Add dialog: torrent sources
+    /// are never probed; a page-shaped URL whose response is a document is a
+    /// media page (an `other` category becomes Video); everything else is a
+    /// direct file. The Rust request has no media-shape fields, so a media
+    /// page cannot be rerouted into the video pipeline from here - the row
+    /// stays in Review for the user to decide.
+    async fn lookup_review_download(&self, id: &str) -> Result<(), EngineError> {
+        let initial = match self.require_download(id) {
+            Ok(download) => download,
+            Err(_) => return Ok(()),
+        };
+        if initial.status != DownloadStatus::Review {
+            return Ok(());
+        }
+        if moth_core::torrent::is_torrent_source(&initial.url) {
+            // A torrent's metadata comes from its magnet/metainfo at start.
+            return Ok(());
+        }
+        let options = ClientOptions {
+            headers: request_headers(&initial.headers),
+            timeout: Some(Duration::from_secs(10)),
+            ..ClientOptions::default()
+        };
+        let result = self.inner.http.probe(&initial.url, options).await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let current = match self.require_download(id) {
+            Ok(download) => download,
+            Err(_) => return Ok(()),
+        };
+        if current.status != DownloadStatus::Review {
+            return Ok(());
+        }
+        match result {
+            Ok(metadata) => {
+                let url_derived = filename_from_url(&current.url);
+                let probed_name = metadata
+                    .content_disposition
+                    .as_deref()
+                    .and_then(filename_from_content_disposition)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| filename_from_url(&metadata.final_url));
+                let filename = if current.filename.is_empty() || current.filename == url_derived {
+                    sanitize_filename(&probed_name)
+                } else {
+                    current.filename.clone()
+                };
+                let media_page = preview::classify_url(&current.url) == PreviewKind::Page
+                    && preview::classify_probed_response(&metadata)
+                        == preview::ProbedSourceKind::MediaPage;
+                let category = if current.category != DownloadCategory::Other {
+                    current.category
+                } else if media_page {
+                    DownloadCategory::Video
+                } else {
+                    category_for(&filename, metadata.content_type.as_deref())
+                };
+                self.patch(
+                    id,
+                    &DownloadPatch::new()
+                        .final_url(Some(&metadata.final_url))
+                        .filename(&filename)
+                        .file_size(metadata.size.unwrap_or(0))
+                        .accept_ranges(metadata.accept_ranges && !metadata.range_unsupported)
+                        .etag(metadata.etag.as_deref())
+                        .last_modified(metadata.last_modified.as_deref())
+                        .content_type(metadata.content_type.as_deref())
+                        .category(category)
+                        .error(None, None),
+                )?;
+                self.emit_status(id, DownloadStatus::Review);
+                Ok(())
+            }
+            Err(error) => {
+                self.patch(
+                    id,
+                    &DownloadPatch::new().error(Some(error.code), Some(&error.message)),
+                )?;
+                self.emit_status(id, DownloadStatus::Review);
+                Ok(())
+            }
         }
     }
 
