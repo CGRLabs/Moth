@@ -18,13 +18,17 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+open = "5"
 moth-core = { path = "../../crates/moth-core" }
 moth-db = { path = "../../crates/moth-db" }
 moth-engine = { path = "../../crates/moth-engine" }
 moth-huggingface = { path = "../../crates/moth-huggingface" }
 moth-media-service = { path = "../../crates/moth-media-service" }
 moth-net = { path = "../../crates/moth-net" }
+moth-torrent = { path = "../../crates/moth-torrent" }
 moth-video = { path = "../../crates/moth-video" }

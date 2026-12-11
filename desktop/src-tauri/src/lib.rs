@@ -5,27 +5,36 @@
 //! broadcasts are re-emitted as Tauri events with the same `moth:event:*`
 //! names the renderer already subscribes to.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use moth_core::{
-    AddDownloadRequest, Download, EngineError, ErrorCode, TransferSettings,
+    AddDownloadRequest, ChecksumAlgorithm, CreateQueuePlanRequest, Download, DownloadStatus,
+    EngineError, ErrorCode, TransferSettings,
 };
 use moth_db::schema::migrate;
 use moth_db::{
-    Database, DownloadRepository, QueuePlanRepository, SettingsRepository,
+    Database, DownloadPatch, DownloadRepository, QueuePlanRepository, SettingsRepository,
 };
+use moth_engine::checksum::{digest_matches, hash_bytes, hash_file};
+use moth_engine::torrent_task::{torrent_download_dir, torrent_metainfo_path};
 use moth_engine::{DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport};
-use moth_huggingface::{inspect as inspect_hugging_face, ReqwestJsonFetcher};
+use moth_huggingface::{
+    hugging_face_download_requests, inspect as inspect_hugging_face, parse_repo_url, repo_url,
+    HuggingFaceAuthStore, Inspection, KeyringSecretStore, ReqwestJsonFetcher,
+};
 use moth_media_service::{
     MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
 };
-use moth_net::HttpClient;
+use moth_net::{ClientOptions, FileRequest, Header, HeaderValue, HttpClient};
+use moth_torrent::{parse_metainfo, MAX_METAINFO_BYTES};
 use moth_video::{AudioOutputFormat, EnsureHelpersOptions, VideoCaptureFormat};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 const SETTINGS_KEY: &str = "appSettings";
 
@@ -52,10 +61,31 @@ pub struct AppState {
     /// AppSettings JSON as the renderer expects it (camelCase, full shape).
     settings: Mutex<Value>,
     startup_recovery: Mutex<Option<RecoveryReport>>,
+    /// Hugging Face token holder backed by the OS credential vault.
+    hf_auth: HuggingFaceAuthStore<KeyringSecretStore>,
+    /// Shared HTTP client for shell-level probes (thumbnails, HF preflight).
+    http: HttpClient,
+    paths: AppPaths,
+    started_at: u64,
+    pending_diagnostic: Mutex<Option<PendingDiagnostic>>,
+}
+
+#[derive(Clone)]
+struct AppPaths {
+    user_data: PathBuf,
+    downloads: PathBuf,
+    logs: PathBuf,
+    database: PathBuf,
+}
+
+struct PendingDiagnostic {
+    id: String,
+    content: String,
 }
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol("moth-artwork", |ctx, request| {
             use tauri::http::Response;
 
@@ -195,12 +225,33 @@ async fn init_state(
             .unwrap_or(false),
     }));
 
+    // Restore the Hugging Face token from the OS vault. An unavailable vault
+    // is not fatal: the store simply stays memory-only.
+    let hf_auth = HuggingFaceAuthStore::new(KeyringSecretStore::new());
+    let _ = hf_auth.load();
+
+    let logs_dir = app
+        .path()
+        .app_log_dir()
+        .unwrap_or_else(|_| data_dir.join("logs"));
+    let http = HttpClient::new()?;
+
     Ok(AppState {
         engine,
         media,
         db: Mutex::new(metadata_db),
         settings: Mutex::new(settings),
         startup_recovery: Mutex::new(Some(report)),
+        hf_auth,
+        http,
+        paths: AppPaths {
+            user_data: data_dir,
+            downloads: download_dir,
+            logs: logs_dir,
+            database: db_path,
+        },
+        started_at: now_ms(),
+        pending_diagnostic: Mutex::new(None),
     })
 }
 
@@ -662,6 +713,187 @@ async fn dispatch(
             to_value(&download)
         }
 
+        "moth:download:setUploadSpeedLimit" => {
+            let id = arg_id(&args)?;
+            let limit = args.get("speedLimit").and_then(Value::as_u64);
+            let download = state
+                .engine
+                .set_upload_speed_limit(&id, limit)
+                .map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        "moth:download:setQuota" => {
+            let id = arg_id(&args)?;
+            let quota = args.get("quotaBytes").and_then(Value::as_u64);
+            let download = state
+                .engine
+                .set_download_quota(&id, quota)
+                .map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        "moth:download:setStatus" => {
+            let id = arg_id(&args)?;
+            let status: DownloadStatus = serde_json::from_value(
+                args.get("status").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|error| invalid_argument(format!("Invalid download status: {error}")))?;
+            let download = state.engine.set_status(&id, status).map_err(engine_error)?;
+            emit_download(app, &download);
+            to_value(&download)
+        }
+
+        // --- torrent file views ---------------------------------------------
+        // The engine exposes no live file-selection API, so the file list is
+        // read from the staged metainfo and a selection change is persisted for
+        // the next start of a paused torrent.
+        "moth:torrent:getFiles" | "moth:torrent:listFiles" => {
+            torrent_files(state, &args).await
+        }
+
+        "moth:torrent:setFiles" => torrent_set_files(state, &args).await,
+
+        "moth:torrent:selectFile" => {
+            let picked = pick_file(
+                app,
+                "Choose a .torrent file",
+                "BitTorrent files",
+                &["torrent"],
+            )
+            .await?;
+            let Some(path) = picked else {
+                return Ok(Value::Null);
+            };
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|error| invalid_argument(format!("Could not read the .torrent file: {error}")))?;
+            if !metadata.is_file()
+                || metadata.len() == 0
+                || metadata.len() > MAX_METAINFO_BYTES as u64
+            {
+                return Err(invalid_argument(
+                    "The selected .torrent file must be between 1 byte and 8 MiB.",
+                ));
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|error| invalid_argument(format!("Could not read the .torrent file: {error}")))?;
+            if bytes.is_empty() || bytes.len() > MAX_METAINFO_BYTES {
+                return Err(invalid_argument(
+                    "The selected .torrent file must be between 1 byte and 8 MiB.",
+                ));
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("download.torrent")
+                .to_string();
+            let sha256 = hash_bytes(&bytes, ChecksumAlgorithm::Sha256);
+            Ok(json!({
+                "fileName": file_name,
+                "metainfo": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "sha256": sha256
+            }))
+        }
+
+        // --- download helpers -----------------------------------------------
+        "moth:download:verify" => verify_download(state, &args).await,
+
+        "moth:download:moveUp" | "moth:download:moveDown" => {
+            let id = arg_id(&args)?;
+            let direction = if method.ends_with("moveUp") { -1 } else { 1 };
+            move_in_queue(state, &id, direction)
+        }
+
+        "moth:download:revealFile" => {
+            let id = arg_id(&args)?;
+            reveal_download(state, &id, RevealMode::Select)
+        }
+
+        "moth:download:openFolder" => {
+            let id = arg_id(&args)?;
+            reveal_download(state, &id, RevealMode::Folder)
+        }
+
+        "moth:download:openFile" => {
+            let id = arg_id(&args)?;
+            let row = download_row(state, &id)?;
+            let Some(row) = row else {
+                return Ok(json!(false));
+            };
+            if row.status != DownloadStatus::Completed {
+                return Ok(json!(false));
+            }
+            let Some(path) = row.final_path.filter(|path| !path.is_empty()) else {
+                return Ok(json!(false));
+            };
+            if !Path::new(&path).exists() {
+                return Ok(json!(false));
+            }
+            open_target(Path::new(&path))?;
+            Ok(json!(true))
+        }
+
+        // Tauri has no cross-platform file-icon extraction API; the renderer
+        // treats `null` as "no icon" and falls back to its extension glyph.
+        "moth:download:fileIcon" => {
+            let _id = arg_id(&args)?;
+            Ok(Value::Null)
+        }
+
+        "moth:download:refreshUrl" => Err(unavailable(
+            "Refreshing a download URL needs DownloadEngine::refresh_url, which this engine build does not expose",
+        )),
+
+        "moth:download:startReview"
+        | "moth:download:reviewRequest"
+        | "moth:download:configureReview" => Err(unavailable(
+            "Review downloads are not implemented by the Rust engine yet; add the download directly",
+        )),
+
+        "moth:download:preview" => Err(unavailable(
+            "URL preview needs the source classifier and probe pipeline, which the Tauri shell does not wire yet",
+        )),
+
+        // --- media previews --------------------------------------------------
+        "moth:media:playlistPreview" => Err(unavailable(
+            "Playlist preview needs a yt-dlp playlist resolver, which the moth-video crate does not expose",
+        )),
+
+        "moth:media:checkDuplicate" => {
+            // Media history is not persisted by the Rust rewrite yet; match
+            // against existing download rows for the same source URL instead.
+            // Advisory only: the caller still lets the user download again.
+            let url = arg_str(&args, "url")?;
+            let rows = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| internal("Database lock poisoned"))?;
+                DownloadRepository::new(&db).list().map_err(db_error)?
+            };
+            let needle = url.trim();
+            Ok(match rows.iter().find(|row| {
+                row.url == needle || row.final_url.as_deref() == Some(needle)
+            }) {
+                Some(row) => json!({
+                    "duplicate": true,
+                    "title": row.filename,
+                    "filename": row.filename
+                }),
+                None => json!({ "duplicate": false, "title": null, "filename": null }),
+            })
+        }
+
+        "moth:media:playlistThumbnail" | "moth:app:getPlaylistThumbnail" => {
+            let url = arg_str(&args, "url")?;
+            playlist_thumbnail(state, &url).await
+        }
+
+
         "moth:download:reorder" => {
             let ordered: Vec<String> = args
                 .get("orderedIds")
@@ -787,27 +1019,110 @@ async fn dispatch(
         // Metadata only: inspection never fetches file bytes and never accepts
         // a repository agreement on the user's behalf.
         "moth:huggingFace:inspect" => {
-            let url = args
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid_argument("A Hugging Face url is required"))?;
+            let url = arg_str(&args, "url")?;
+            let token = state.hf_auth.get_token();
             let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
-            let inspection = inspect_hugging_face(&fetcher, url, None)
+            let inspection = inspect_hugging_face(&fetcher, &url, token.as_deref())
                 .await
                 .map_err(engine_error)?;
             to_value(&inspection)
         }
 
-        // No OS-vault token store in the Rust rewrite yet. Report a
-        // disconnected account so the panel can still browse public repos.
-        "moth:huggingFace:status" => Ok(json!({
-            "connected": false,
-            "username": null,
-            "tokenType": null,
-            "validatedAt": null,
-            "persisted": false,
-            "message": null
-        })),
+        "moth:huggingFace:status" => to_value(&state.hf_auth.status()),
+
+        "moth:huggingFace:connect" => {
+            let token = arg_str(&args, "token")?;
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            let status = state
+                .hf_auth
+                .connect(&token, &fetcher)
+                .await
+                .map_err(engine_error)?;
+            to_value(&status)
+        }
+
+        "moth:huggingFace:disconnect" => to_value(&state.hf_auth.disconnect()),
+
+        "moth:huggingFace:checkAccess" => {
+            let url = arg_str(&args, "url")?;
+            if !hugging_face_enabled(state) {
+                return Ok(json!({
+                    "allowed": false,
+                    "message": "Hugging Face integration is disabled in settings"
+                }));
+            }
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            to_value(&state.hf_auth.check_access(&url, &fetcher).await)
+        }
+
+        "moth:huggingFace:download" => {
+            let url = arg_str(&args, "url")?;
+            let paths = arg_string_array(&args, "paths")?;
+            if paths.is_empty() {
+                return Err(invalid_argument("Select at least one Hugging Face file"));
+            }
+            if !hugging_face_enabled(state) {
+                return Err(invalid_argument("Hugging Face integration is disabled in settings"));
+            }
+            let plan = args.get("plan").filter(|value| !value.is_null()).cloned();
+            let token = state.hf_auth.get_token();
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            let inspection =
+                inspect_hugging_face(&fetcher, &url, token.as_deref())
+                    .await
+                    .map_err(engine_error)?;
+            // A selection may span folders (whole-repo snapshot), so resolve
+            // every missing path's folder before building the requests.
+            let inspection = complete_inspection(&fetcher, inspection, &paths, token.as_deref()).await?;
+            let requests =
+                hugging_face_download_requests(&inspection, &paths).map_err(engine_error)?;
+            if let Some(first) = requests.first() {
+                preflight_hugging_face_file(&state.http, &first.url, token.as_deref()).await?;
+            }
+            let mut downloads = Vec::with_capacity(requests.len());
+            let mut download_ids = Vec::with_capacity(requests.len());
+            for request in requests {
+                let download = state.engine.add(request).map_err(engine_error)?;
+                emit_download(app, &download);
+                download_ids.push(download.id.clone());
+                downloads.push(json!({
+                    "id": download.id,
+                    "filename": download.filename,
+                    "fileSize": download.file_size,
+                    "acceptRanges": download.accept_ranges
+                }));
+            }
+            let plans = match plan {
+                Some(mut plan) => {
+                    let object = plan.as_object_mut().ok_or_else(|| {
+                        invalid_argument("Invalid queue plan request: expected an object")
+                    })?;
+                    object.insert("downloadIds".to_string(), json!(download_ids));
+                    let request: CreateQueuePlanRequest =
+                        serde_json::from_value(plan).map_err(|error| {
+                            invalid_argument(format!("Invalid queue plan request: {error}"))
+                        })?;
+                    state.engine.create_queue_plan(request).map_err(engine_error)?
+                }
+                None => Vec::new(),
+            };
+            emit_stats(app, &state.engine);
+            Ok(json!({ "downloads": downloads, "plans": plans }))
+        }
+
+        "moth:huggingFace:openTokenPage" => {
+            open_external("https://huggingface.co/settings/tokens")?;
+            Ok(Value::Null)
+        }
+
+        "moth:huggingFace:openRepo" => {
+            let url = arg_str(&args, "url")?;
+            let reference = parse_repo_url(&url)
+                .ok_or_else(|| invalid_argument("Not a Hugging Face repository URL"))?;
+            open_external(&reference.source_url)?;
+            Ok(Value::Null)
+        }
+
 
         "moth:queuePlan:list" => {
             let plans = {
@@ -816,6 +1131,126 @@ async fn dispatch(
             };
             to_value(&plans)
         }
+
+        "moth:queuePlan:create" => {
+            let request: CreateQueuePlanRequest = serde_json::from_value(args)
+                .map_err(|error| invalid_argument(format!("Invalid queue plan request: {error}")))?;
+            to_value(&state.engine.create_queue_plan(request).map_err(engine_error)?)
+        }
+
+        "moth:queuePlan:cancel" => {
+            let id = arg_id(&args)?;
+            to_value(&state.engine.cancel_queue_plan(&id).map_err(engine_error)?)
+        }
+
+        "moth:queuePlan:remove" => {
+            let id = arg_id(&args)?;
+            to_value(&state.engine.remove_queue_plan(&id).map_err(engine_error)?)
+        }
+
+        // --- window & app ----------------------------------------------------
+        "moth:window:action" => {
+            let action = arg_str(&args, "action")?;
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| internal("The main window is not available"))?;
+            let result = match action.as_str() {
+                "minimize" => window.minimize(),
+                "maximize" => {
+                    if window.is_maximized().unwrap_or(false) {
+                        window.unmaximize()
+                    } else {
+                        window.maximize()
+                    }
+                }
+                "restore" => window.unminimize().and_then(|_| window.set_focus()),
+                "hide" => window.hide(),
+                "close" => window.close(),
+                other => return Err(invalid_argument(format!("Unknown window action: {other}"))),
+            };
+            result.map_err(|error| internal(format!("Window action failed: {error}")))?;
+            Ok(json!(true))
+        }
+
+        "moth:app:quit" => {
+            app.exit(0);
+            Ok(Value::Null)
+        }
+
+        "moth:dialog:selectDirectory" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Choose a download folder")
+                .to_string();
+            let picked = pick_folder(app, &title).await?;
+            Ok(picked
+                .map(|path| json!(path.to_string_lossy()))
+                .unwrap_or(Value::Null))
+        }
+
+        "moth:app:paths" => Ok(paths_json(state)),
+
+        "moth:app:info" => Ok(json!({
+            "version": app.package_info().version.to_string(),
+            "electron": "n/a",
+            "chrome": "n/a",
+            "node": "n/a",
+            "platform": platform_name(),
+            "arch": arch_name(),
+            "startedAt": state.started_at
+        })),
+
+        "moth:app:diskUsage" => Ok(match disk_usage(&state.paths.downloads) {
+            Some((total, free)) => json!({ "totalBytes": total, "freeBytes": free }),
+            None => Value::Null,
+        }),
+
+        "moth:app:ingestInfo" => Ok(ingest_info(state)),
+
+        "moth:app:openLogs" => {
+            let logs = state.paths.logs.clone();
+            let _ = std::fs::create_dir_all(&logs);
+            open_target(&logs)?;
+            Ok(json!(true))
+        },
+
+        "moth:app:openExtension" => {
+            // No unpacked browser extension ships with the Tauri build.
+            Ok(json!(false))
+        },
+
+        "moth:app:extensionStatus" => Ok(json!({
+            "supported": false,
+            "packaged": false,
+            "extensionId": null,
+            "browsers": []
+        })),
+
+        "moth:app:installExtension" => Ok(json!({
+            "supported": false,
+            "crxPath": null,
+            "results": [],
+            "restartRequired": false
+        })),
+
+        "moth:app:prepareExtensionSetup" => Err(unavailable(
+            "The browser extension is not bundled with the Tauri desktop build",
+        )),
+
+        "moth:app:regenerateToken" => Err(unavailable(
+            "Browser integration is not running in the Tauri desktop build",
+        )),
+
+        "moth:deeplink:status" => Ok(json!({ "registered": false })),
+
+        "moth:deeplink:register" => Err(unavailable(
+            "The moth:// protocol is not registered by the Tauri shell yet",
+        )),
+
+        "moth:app:prepareDiagnosticReport" => prepare_diagnostic(state),
+        "moth:app:discardDiagnosticReport" => discard_diagnostic(state, &args),
+        "moth:app:saveDiagnosticReport" => save_diagnostic(app, state, &args).await,
 
         "moth:engine:recover" => {
             let report = state.engine.rescan(None).await.map_err(engine_error)?;
@@ -833,6 +1268,741 @@ fn arg_id(args: &Value) -> Result<String, Value> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| invalid_argument("Missing or invalid argument: id"))
+}
+
+fn arg_str(args: &Value, key: &str) -> Result<String, Value> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_argument(format!("Missing or invalid argument: {key}")))
+}
+
+fn arg_string_array(args: &Value, key: &str) -> Result<Vec<String>, Value> {
+    let items = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_argument(format!("Missing or invalid argument: {key}")))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    invalid_argument(format!(
+                        "Invalid entry in {key}: expected a non-empty string"
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn arg_usize_array(args: &Value, key: &str) -> Result<Vec<usize>, Value> {
+    let items = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_argument(format!("Missing or invalid argument: {key}")))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    invalid_argument(format!("Invalid entry in {key}: expected a file index"))
+                })
+        })
+        .collect()
+}
+
+fn hugging_face_enabled(state: &AppState) -> bool {
+    state
+        .settings
+        .lock()
+        .map(|settings| {
+            settings
+                .get("huggingFaceIntegration")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true)
+}
+
+/// Resolves every selected path that the first folder listing did not contain
+/// by inspecting its parent folder (a selection may span the whole repo).
+async fn complete_inspection(
+    fetcher: &ReqwestJsonFetcher,
+    mut inspection: Inspection,
+    paths: &[String],
+    token: Option<&str>,
+) -> Result<Inspection, Value> {
+    let known = inspection
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<HashSet<_>>();
+    let missing = paths
+        .iter()
+        .filter(|path| !known.contains(path.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(inspection);
+    }
+    let mut folders = HashSet::new();
+    for path in missing {
+        let folder = path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("")
+            .to_string();
+        if !folders.insert(folder.clone()) {
+            continue;
+        }
+        if folders.len() > 64 {
+            return Err(invalid_argument(
+                "Too many Hugging Face folders to resolve for this selection",
+            ));
+        }
+        let mut reference = inspection.repo_ref.clone();
+        reference.tree_path = folder;
+        let target = repo_url(&reference);
+        let listing = inspect_hugging_face(fetcher, &target, token)
+            .await
+            .map_err(engine_error)?;
+        for file in listing.files {
+            if !inspection
+                .files
+                .iter()
+                .any(|known| known.path == file.path)
+            {
+                inspection.files.push(file);
+            }
+        }
+    }
+    Ok(inspection)
+}
+
+/// One ranged request for the first selected file, so a permission failure is
+/// reported before a batch of doomed download rows is created.
+async fn preflight_hugging_face_file(
+    http: &HttpClient,
+    url: &str,
+    token: Option<&str>,
+) -> Result<(), Value> {
+    let mut options = ClientOptions::new()
+        .with_header(Header::from_static("accept"), HeaderValue::from_static("*/*"))
+        .with_header(
+            Header::from_static("user-agent"),
+            HeaderValue::from_static("MothDownloadManager/1.0"),
+        )
+        .with_timeout(Duration::from_secs(15));
+    if let Some(token) = token {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| invalid_argument("The Hugging Face token contains invalid characters"))?;
+        options = options.with_header(Header::from_static("authorization"), value);
+    }
+    match http.probe_range(url, options).await {
+        Ok(_) => Ok(()),
+        Err(error) => match error.http_status {
+            Some(401 | 403) => Err(invalid_argument(if token.is_some() {
+                "Hugging Face denied access. Accept this repository on the website with the same account, then recheck."
+            } else {
+                "This Hugging Face repository is gated or private. Connect an account that has accepted access."
+            })),
+            Some(404) => Err(invalid_argument("Hugging Face file not found")),
+            _ => Err(engine_error(error)),
+        },
+    }
+}
+
+/// Read-only torrent file list from the staged metainfo.
+///
+/// The engine exposes no live file view, so per-file `downloaded` is measured
+/// from disk and `priority` is always 0. `null` means metadata is not staged
+/// yet (magnet links resolve it in the engine's own sidecar, which Moth does
+/// not write).
+async fn torrent_files(state: &AppState, args: &Value) -> Result<Value, Value> {
+    let id = arg_id(args)?;
+    let snapshot = state
+        .engine
+        .get_snapshot(&id)
+        .map_err(engine_error)?
+        .ok_or_else(|| invalid_argument("Unknown download"))?;
+    let download = snapshot.download;
+    if !moth_core::torrent::is_torrent_source(&download.url) {
+        return Err(invalid_argument("Not a BitTorrent download"));
+    }
+    let settings = state.engine.settings();
+    let bytes = match tokio::fs::read(torrent_metainfo_path(&settings, &id)).await {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(Value::Null),
+    };
+    let metainfo =
+        parse_metainfo(&bytes).map_err(|error| invalid_argument(error.to_string()))?;
+    let data_dir = torrent_download_dir(&settings, &id);
+    let selection = download.torrent_files.clone();
+    let mut files = Vec::with_capacity(metainfo.files.len());
+    for file in &metainfo.files {
+        let wanted = selection
+            .as_ref()
+            .map_or(true, |indexes| indexes.contains(&file.index));
+        let downloaded = if file.padding {
+            0
+        } else {
+            tokio::fs::metadata(data_dir.join(file.path.as_str()))
+                .await
+                .map(|metadata| metadata.len().min(file.length))
+                .unwrap_or(0)
+        };
+        files.push(json!({
+            "index": file.index,
+            "name": file.path,
+            "size": file.length,
+            "downloaded": downloaded,
+            "wanted": wanted,
+            "priority": 0
+        }));
+    }
+    Ok(Value::Array(files))
+}
+
+/// Persists a new file selection. Only a paused torrent accepts one: the
+/// running task keeps the selection it was started with, and the next start
+/// reads the saved one.
+async fn torrent_set_files(state: &AppState, args: &Value) -> Result<Value, Value> {
+    let id = arg_id(args)?;
+    let indexes = arg_usize_array(args, "indexes")?;
+    if indexes.is_empty() {
+        return Err(invalid_argument("Select at least one torrent file"));
+    }
+    let snapshot = state
+        .engine
+        .get_snapshot(&id)
+        .map_err(engine_error)?
+        .ok_or_else(|| invalid_argument("Unknown download"))?;
+    let download = snapshot.download;
+    if !moth_core::torrent::is_torrent_source(&download.url) {
+        return Err(invalid_argument("Not a BitTorrent download"));
+    }
+    if download.status != DownloadStatus::Paused || state.engine.is_active(&id) {
+        return Err(invalid_argument(
+            "Pause the torrent before changing its file selection; a running torrent keeps the selection it started with",
+        ));
+    }
+    let settings = state.engine.settings();
+    let bytes = tokio::fs::read(torrent_metainfo_path(&settings, &id))
+        .await
+        .map_err(|_| {
+            invalid_argument(
+                "Torrent metadata is not available yet; start the torrent once to fetch it",
+            )
+        })?;
+    let metainfo =
+        parse_metainfo(&bytes).map_err(|error| invalid_argument(error.to_string()))?;
+    moth_torrent::validate_file_selection(&metainfo.files, &indexes)
+        .map_err(|error| invalid_argument(error.to_string()))?;
+    {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| internal("Database lock poisoned"))?;
+        DownloadRepository::new(&db)
+            .update(&id, &DownloadPatch::new().torrent_files(Some(&indexes)))
+            .map_err(db_error)?;
+    }
+    let updated = state
+        .engine
+        .get_snapshot(&id)
+        .map_err(engine_error)?
+        .map(|snapshot| snapshot.download)
+        .ok_or_else(|| invalid_argument("Unknown download"))?;
+    to_value(&updated)
+}
+
+fn download_row(state: &AppState, id: &str) -> Result<Option<Download>, Value> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| internal("Database lock poisoned"))?;
+    DownloadRepository::new(&db).get(id).map_err(db_error)
+}
+
+async fn verify_download(state: &AppState, args: &Value) -> Result<Value, Value> {
+    let id = arg_id(args)?;
+    let Some(row) = download_row(state, &id)? else {
+        return Ok(json!({ "outcome": "unavailable" }));
+    };
+    if row.status != DownloadStatus::Completed
+        || moth_core::torrent::is_torrent_source(&row.url)
+    {
+        return Ok(json!({ "outcome": "unavailable" }));
+    }
+    let Some(final_path) = row.final_path.clone().filter(|path| !path.is_empty()) else {
+        return Ok(json!({ "outcome": "unavailable" }));
+    };
+    let path = PathBuf::from(final_path);
+    if !tokio::fs::metadata(&path)
+        .await
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Ok(json!({ "outcome": "unavailable" }));
+    }
+    let algorithm = row
+        .expected_checksum
+        .as_ref()
+        .map(|spec| spec.algorithm)
+        .unwrap_or(ChecksumAlgorithm::Sha256);
+    let actual = hash_file(&path, algorithm).await.map_err(engine_error)?;
+    let algorithm = serde_json::to_value(algorithm).unwrap_or_else(|_| json!("sha256"));
+    Ok(match &row.expected_checksum {
+        Some(spec) => json!({
+            "outcome": if digest_matches(&actual, &spec.value) { "verified" } else { "mismatch" },
+            "algorithm": algorithm,
+            "actual": actual,
+            "expected": spec.value
+        }),
+        None => json!({
+            "outcome": "unverified",
+            "algorithm": algorithm,
+            "actual": actual,
+            "expected": null
+        }),
+    })
+}
+
+/// Swaps one row with its neighbour, renumbers priorities densely and applies
+/// the same order to the engine's queue.
+fn move_in_queue(state: &AppState, id: &str, direction: i64) -> Result<Value, Value> {
+    let rows = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| internal("Database lock poisoned"))?;
+        DownloadRepository::new(&db).list().map_err(db_error)?
+    };
+    let Some(index) = rows.iter().position(|row| row.id == id) else {
+        return to_value(&rows);
+    };
+    let target = index as i64 + direction;
+    if target < 0 || target as usize >= rows.len() {
+        return to_value(&rows);
+    }
+    let mut ordered = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    ordered.swap(index, target as usize);
+    {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| internal("Database lock poisoned"))?;
+        let repository = DownloadRepository::new(&db);
+        for (priority, download_id) in ordered.iter().enumerate() {
+            repository
+                .update(
+                    download_id,
+                    &DownloadPatch::new().priority(priority as i64),
+                )
+                .map_err(db_error)?;
+        }
+    }
+    state.engine.reorder(&ordered).map_err(engine_error)?;
+    let rows = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| internal("Database lock poisoned"))?;
+        DownloadRepository::new(&db).list().map_err(db_error)?
+    };
+    to_value(&rows)
+}
+
+enum RevealMode {
+    Select,
+    Folder,
+}
+
+fn reveal_download(state: &AppState, id: &str, mode: RevealMode) -> Result<Value, Value> {
+    let Some(row) = download_row(state, id)? else {
+        return Ok(json!(false));
+    };
+    let output = row
+        .final_path
+        .clone()
+        .or_else(|| Some(row.temp_path.clone()))
+        .unwrap_or_default();
+    if output.is_empty() {
+        return Ok(json!(false));
+    }
+    let path = PathBuf::from(&output);
+    let torrent = moth_core::torrent::is_torrent_source(&row.url);
+    match mode {
+        RevealMode::Select => {
+            if !path.exists() {
+                return Ok(json!(false));
+            }
+            reveal_target(&path)?;
+        }
+        RevealMode::Folder => {
+            let target = if torrent {
+                path
+            } else {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            open_target(&target)?;
+        }
+    }
+    Ok(json!(true))
+}
+
+fn reveal_target(path: &Path) -> Result<(), Value> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(format!("/select,{}", path.display()));
+        command
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| internal(format!("Could not reveal the file: {error}")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| internal(format!("Could not reveal the file: {error}")))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = path.parent().unwrap_or(path);
+        open_target(target)
+    }
+}
+
+fn open_target(target: &Path) -> Result<(), Value> {
+    let mut commands = open::commands(target);
+    let Some(command) = commands.first_mut() else {
+        return Err(internal("No system opener is available"));
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| internal(format!("Could not open {}: {error}", target.display())))
+}
+
+fn open_external(url: &str) -> Result<(), Value> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(invalid_argument("Only http(s) links can be opened"));
+    }
+    open_target(Path::new(url))
+}
+
+async fn pick_file(
+    app: &AppHandle,
+    title: &str,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Result<Option<PathBuf>, Value> {
+    let app = app.clone();
+    let title = title.to_string();
+    let filter_name = filter_name.to_string();
+    let extensions = extensions
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect::<Vec<_>>();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let extensions = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+        app.dialog()
+            .file()
+            .set_title(title)
+            .add_filter(filter_name, &extensions)
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|error| internal(format!("File dialog failed: {error}")))?;
+    file_path(picked)
+}
+
+async fn pick_folder(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, Value> {
+    let app = app.clone();
+    let title = title.to_string();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title(title)
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|error| internal(format!("Folder dialog failed: {error}")))?;
+    file_path(picked)
+}
+
+fn file_path(
+    picked: Option<tauri_plugin_dialog::FilePath>,
+) -> Result<Option<PathBuf>, Value> {
+    picked
+        .map(|path| {
+            path.into_path()
+                .map_err(|error| invalid_argument(error.to_string()))
+        })
+        .transpose()
+}
+
+/// Fetches a small image URL and inlines it as a data URL. Any failure is
+/// `null`: a thumbnail must never block playlist selection.
+async fn playlist_thumbnail(state: &AppState, url: &str) -> Result<Value, Value> {
+    const MAX_BYTES: usize = 256 * 1024;
+    let options = ClientOptions::new()
+        .with_header(
+            Header::from_static("accept"),
+            HeaderValue::from_static("image/avif,image/webp,image/png,image/jpeg"),
+        )
+        .with_timeout(Duration::from_secs(5));
+    let mut response = match state
+        .http
+        .open_file(FileRequest::new(url).with_options(options))
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return Ok(Value::Null),
+    };
+    let mime = response
+        .headers
+        .get(Header::from_static("content-type"))
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        mime.as_str(),
+        "image/avif" | "image/webp" | "image/png" | "image/jpeg"
+    ) || response.content_length > MAX_BYTES as u64
+    {
+        return Ok(Value::Null);
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.body.next_chunk().await {
+        let Ok(chunk) = chunk else {
+            return Ok(Value::Null);
+        };
+        if data.len() + chunk.len() > MAX_BYTES {
+            return Ok(Value::Null);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(json!(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&data)
+    )))
+}
+
+fn paths_json(state: &AppState) -> Value {
+    json!({
+        "userData": state.paths.user_data.to_string_lossy(),
+        "downloads": state.paths.downloads.to_string_lossy(),
+        "logs": state.paths.logs.to_string_lossy(),
+        "database": state.paths.database.to_string_lossy()
+    })
+}
+
+fn platform_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+/// Free/total bytes on the volume holding `path`. Only Windows is implemented;
+/// the contract allows `null` where the information is unavailable.
+#[cfg(target_os = "windows")]
+fn disk_usage(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let result =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    (result != 0).then_some((total, free))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn disk_usage(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// The ingest server is not hosted by the Tauri shell, but the token and port
+/// the settings page shows still come from the persisted settings.
+fn ingest_info(state: &AppState) -> Value {
+    let settings = state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or(Value::Null);
+    json!({
+        "enabled": settings.get("browserIntegration").and_then(Value::as_bool).unwrap_or(false),
+        "running": false,
+        "port": settings.get("ingestPort").and_then(Value::as_u64).unwrap_or(24678),
+        "token": settings.get("ingestToken").and_then(Value::as_str).unwrap_or(""),
+        "extensionPath": "",
+        "watchedFolders": []
+    })
+}
+
+fn prepare_diagnostic(state: &AppState) -> Result<Value, Value> {
+    let downloads = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| internal("Database lock poisoned"))?;
+        DownloadRepository::new(&db).list().map_err(db_error)?
+    };
+    let settings = state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .map_err(|_| internal("Settings lock poisoned"))?;
+    let report = json!({
+        "generatedAt": now_ms(),
+        "app": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": platform_name(),
+            "architecture": arch_name()
+        },
+        "settings": {
+            "maxConcurrentDownloads": settings.get("maxConcurrentDownloads"),
+            "defaultConnections": settings.get("defaultConnections"),
+            "chunkSize": settings.get("chunkSize"),
+            "maxRetries": settings.get("maxRetries"),
+            "logLevel": settings.get("logLevel")
+        },
+        "downloads": downloads
+            .iter()
+            .map(|download| json!({
+                "status": download.status,
+                "errorCode": download.error_code.map(|code| code.as_str())
+            }))
+            .collect::<Vec<_>>()
+    });
+    let preview = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+    );
+    let id = format!("diagnostic-{}", now_ms());
+    {
+        let mut pending = state
+            .pending_diagnostic
+            .lock()
+            .map_err(|_| internal("Diagnostic lock poisoned"))?;
+        *pending = Some(PendingDiagnostic {
+            id: id.clone(),
+            content: preview.clone(),
+        });
+    }
+    Ok(json!({ "id": id, "preview": preview }))
+}
+
+fn discard_diagnostic(state: &AppState, args: &Value) -> Result<Value, Value> {
+    let id = arg_str(args, "id")?;
+    let mut pending = state
+        .pending_diagnostic
+        .lock()
+        .map_err(|_| internal("Diagnostic lock poisoned"))?;
+    if pending.as_ref().is_some_and(|report| report.id == id) {
+        *pending = None;
+    }
+    Ok(Value::Null)
+}
+
+async fn save_diagnostic(
+    app: &AppHandle,
+    state: &AppState,
+    args: &Value,
+) -> Result<Value, Value> {
+    let id = arg_str(args, "id")?;
+    let content = {
+        let pending = state
+            .pending_diagnostic
+            .lock()
+            .map_err(|_| internal("Diagnostic lock poisoned"))?;
+        match pending.as_ref() {
+            Some(report) if report.id == id => report.content.clone(),
+            _ => {
+                return Err(invalid_argument(
+                    "The diagnostic report preview has expired. Generate a new preview before saving.",
+                ));
+            }
+        }
+    };
+    let app = app.clone();
+    let default_name = format!("moth-diagnostics-{}.json", now_ms());
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Save Moth diagnostic report")
+            .set_file_name(default_name)
+            .add_filter("JSON report", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|error| internal(format!("Save dialog failed: {error}")))?;
+    let Some(path) = file_path(picked)? else {
+        return Ok(Value::Null);
+    };
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|error| internal(format!("Could not write the diagnostic report: {error}")))?;
+    {
+        let mut pending = state
+            .pending_diagnostic
+            .lock()
+            .map_err(|_| internal("Diagnostic lock poisoned"))?;
+        if pending.as_ref().is_some_and(|report| report.id == id) {
+            *pending = None;
+        }
+    }
+    Ok(json!(path.to_string_lossy()))
+}
+
+fn unavailable(message: impl Into<String>) -> Value {
+    json!({
+        "code": "PRECONDITION_FAILED",
+        "message": message.into(),
+        "retryable": false
+    })
 }
 
 fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, Value> {
