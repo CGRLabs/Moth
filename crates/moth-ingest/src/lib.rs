@@ -6,6 +6,7 @@
 //! every response that carries a download strips private headers and redacts
 //! credentials embedded in URLs.
 
+pub mod extension_install;
 mod redact;
 mod server;
 mod token;

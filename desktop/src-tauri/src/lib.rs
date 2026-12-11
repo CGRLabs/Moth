@@ -25,6 +25,14 @@ use moth_huggingface::{
     hugging_face_download_requests, inspect as inspect_hugging_face, parse_repo_url, repo_url,
     HuggingFaceAuthStore, Inspection, KeyringSecretStore, ReqwestJsonFetcher,
 };
+use moth_ingest::extension_install::{
+    BrowserId, ExtensionEnv, RegExeWriter, extension_source_dir, extension_status,
+    install_extension, prepare_extension_setup, read_extension_identity,
+};
+use moth_ingest::{
+    DEFAULT_INGEST_PORT, IngestConfig, IngestHandle, ensure_token, generate_token,
+    start_ingest_server,
+};
 use moth_media_service::{
     MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
 };
@@ -67,6 +75,15 @@ pub struct AppState {
     paths: AppPaths,
     started_at: u64,
     pending_diagnostic: Mutex<Option<PendingDiagnostic>>,
+    /// Loopback ingest endpoint owned by the shell, plus the token it was
+    /// started with so a token change restarts it.
+    ingest: Mutex<IngestSlot>,
+}
+
+#[derive(Default)]
+struct IngestSlot {
+    handle: Option<IngestHandle>,
+    token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -75,6 +92,8 @@ struct AppPaths {
     downloads: PathBuf,
     logs: PathBuf,
     database: PathBuf,
+    /// Where packaged resources (including the browser extension) live.
+    resources: PathBuf,
 }
 
 struct PendingDiagnostic {
@@ -83,7 +102,7 @@ struct PendingDiagnostic {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol("moth-artwork", |ctx, request| {
             use tauri::http::Response;
@@ -129,12 +148,28 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = tauri::async_runtime::block_on(init_state(&handle))?;
             app.manage(state);
+            if let Err(error) =
+                tauri::async_runtime::block_on(sync_ingest(app.state::<AppState>().inner()))
+            {
+                eprintln!("Moth: could not sync browser integration: {error}");
+            }
             start_event_forwarder(&handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![moth_dispatch])
-        .run(tauri::generate_context!())
-        .expect("error while running Moth");
+        .build(tauri::generate_context!())
+        .expect("error while building Moth");
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            // Dropping the handle signals shutdown and aborts the server task.
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if let Ok(mut slot) = state.ingest.lock() {
+                    slot.handle.take();
+                    slot.token = None;
+                }
+            }
+        }
+    });
 }
 
 async fn init_state(
@@ -233,6 +268,12 @@ async fn init_state(
         .path()
         .app_log_dir()
         .unwrap_or_else(|_| data_dir.join("logs"));
+    // Packaged resources carry the browser extension; in a dev build this is
+    // the executable directory, where no extension assets exist yet.
+    let resources_dir = app
+        .path()
+        .resource_dir()
+        .unwrap_or_else(|_| data_dir.clone());
     let http = HttpClient::new()?;
 
     Ok(AppState {
@@ -248,9 +289,11 @@ async fn init_state(
             downloads: download_dir,
             logs: logs_dir,
             database: db_path,
+            resources: resources_dir,
         },
         started_at: now_ms(),
         pending_diagnostic: Mutex::new(None),
+        ingest: Mutex::new(IngestSlot::default()),
     })
 }
 
@@ -307,6 +350,147 @@ fn merge_settings(stored: Option<Value>, defaults: Value) -> Value {
             Value::Object(base)
         }
         (_, defaults) => defaults,
+    }
+}
+
+fn persist_settings(state: &AppState, settings: &Value) -> Result<(), Value> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| internal("Database lock poisoned"))?;
+    SettingsRepository::new(&db)
+        .set_json(SETTINGS_KEY, settings)
+        .map_err(db_error)
+}
+
+/// Merges one key into the in-memory settings and persists the result.
+fn update_settings(state: &AppState, key: &str, value: Value) -> Result<Value, Value> {
+    let updated = {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| internal("Settings lock poisoned"))?;
+        if let Some(object) = settings.as_object_mut() {
+            object.insert(key.to_string(), value);
+        }
+        settings.clone()
+    };
+    persist_settings(state, &updated)?;
+    Ok(updated)
+}
+
+fn extension_env(state: &AppState) -> ExtensionEnv {
+    ExtensionEnv {
+        app_data_dir: state.paths.user_data.clone(),
+        resources_dir: state.paths.resources.clone(),
+        local_app_data: moth_ingest::extension_install::default_local_app_data(),
+    }
+}
+
+/// Reconciles the loopback ingest server with the persisted settings.
+///
+/// Starts it when browser integration is enabled, restarts it when the port
+/// or token changed, and stops it when disabled. A failed start disables the
+/// setting rather than leaving the UI claiming a server that is not running.
+async fn sync_ingest(state: &AppState) -> Result<(), Value> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| internal("Settings lock poisoned"))?
+        .clone();
+    let enabled = settings
+        .get("browserIntegration")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let requested_port = settings
+        .get("ingestPort")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .unwrap_or(DEFAULT_INGEST_PORT);
+    let stored_token = settings
+        .get("ingestToken")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let token = ensure_token(stored_token);
+    if token != stored_token {
+        update_settings(state, "ingestToken", json!(token))?;
+    }
+
+    if !enabled {
+        let handle = {
+            let mut slot = state
+                .ingest
+                .lock()
+                .map_err(|_| internal("Ingest lock poisoned"))?;
+            slot.token = None;
+            slot.handle.take()
+        };
+        if let Some(handle) = handle {
+            handle.close().await;
+        }
+        return Ok(());
+    }
+
+    let matches_running = {
+        let slot = state
+            .ingest
+            .lock()
+            .map_err(|_| internal("Ingest lock poisoned"))?;
+        slot.handle.as_ref().map(|handle| handle.port) == Some(requested_port)
+            && slot.token.as_deref() == Some(token.as_str())
+    };
+    if matches_running {
+        return Ok(());
+    }
+
+    let previous = {
+        let mut slot = state
+            .ingest
+            .lock()
+            .map_err(|_| internal("Ingest lock poisoned"))?;
+        slot.token = None;
+        slot.handle.take()
+    };
+    if let Some(handle) = previous {
+        handle.close().await;
+    }
+
+    let extension_id = read_extension_identity(&state.paths.resources)
+        .ok()
+        .flatten()
+        .map(|identity| identity.id);
+    match start_ingest_server(IngestConfig {
+        port: requested_port,
+        token: token.clone(),
+        extension_id,
+        engine: state.engine.clone(),
+        logs_path: Some(state.paths.logs.join("moth.log")),
+        on_port: None,
+    })
+    .await
+    {
+        Ok(handle) => {
+            let actual_port = handle.port;
+            {
+                let mut slot = state
+                    .ingest
+                    .lock()
+                    .map_err(|_| internal("Ingest lock poisoned"))?;
+                slot.handle = Some(handle);
+                slot.token = Some(token);
+            }
+            if actual_port != requested_port {
+                // Persist the port actually bound so the UI shows the truth.
+                update_settings(state, "ingestPort", json!(actual_port))?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            // The token is a secret: log only the engine's message.
+            eprintln!("Moth: ingest server could not start: {}", error.message);
+            update_settings(state, "browserIntegration", json!(false))?;
+            Ok(())
+        }
     }
 }
 
@@ -1000,6 +1184,13 @@ async fn dispatch(
             let _ = state
                 .engine
                 .set_global_speed_limit(merged.get("globalSpeedLimit").and_then(Value::as_u64));
+            sync_ingest(state).await?;
+            // A failed ingest start may have disabled the integration.
+            let merged = state
+                .settings
+                .lock()
+                .map(|settings| settings.clone())
+                .map_err(|_| internal("Settings lock poisoned"))?;
             let _ = app.emit(EVENT_SETTINGS_CHANGED, merged.clone());
             Ok(merged)
         }
@@ -1255,32 +1446,82 @@ async fn dispatch(
             Ok(json!(true))
         },
 
-        "moth:app:openExtension" => {
-            // No unpacked browser extension ships with the Tauri build.
-            Ok(json!(false))
+        "moth:app:openExtension" => match extension_source_dir(&state.paths.resources) {
+            Some(path) => {
+                open_target(&path)?;
+                Ok(json!(true))
+            }
+            None => Ok(json!(false)),
         },
 
-        "moth:app:extensionStatus" => Ok(json!({
-            "supported": false,
-            "packaged": false,
-            "extensionId": null,
-            "browsers": []
-        })),
+        "moth:app:extensionStatus" => {
+            let env = extension_env(state);
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut writer = RegExeWriter::new();
+                serde_json::to_value(extension_status(&env, &mut writer, &|path| path.exists()))
+            })
+            .await
+            .map_err(|error| internal(format!("Extension status task failed: {error}")))?
+            .map_err(|error| internal(error.to_string()))
+        }
 
-        "moth:app:installExtension" => Ok(json!({
-            "supported": false,
-            "crxPath": null,
-            "results": [],
-            "restartRequired": false
-        })),
+        "moth:app:installExtension" => {
+            let requested: Vec<BrowserId> = match args.get("browsers") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str().and_then(BrowserId::parse).ok_or_else(|| {
+                            invalid_argument("Unknown browser in the extension install request")
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                Some(_) => {
+                    return Err(invalid_argument("browsers must be an array"));
+                }
+            };
+            let env = extension_env(state);
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let mut writer = RegExeWriter::new();
+                install_extension(&env, &requested, &mut writer, &|path| path.exists())
+            })
+            .await
+            .map_err(|error| internal(format!("Extension install task failed: {error}")))?;
+            match result {
+                Ok(result) => to_value(&result),
+                Err(error) => Err(invalid_argument(error.to_string())),
+            }
+        }
 
-        "moth:app:prepareExtensionSetup" => Err(unavailable(
-            "The browser extension is not bundled with the Tauri desktop build",
-        )),
+        "moth:app:prepareExtensionSetup" => {
+            let desktop = app.path().desktop_dir().map_err(|error| {
+                internal(format!("Could not locate the Desktop folder: {error}"))
+            })?;
+            let resources = state.paths.resources.clone();
+            let folder = tauri::async_runtime::spawn_blocking(move || {
+                prepare_extension_setup(&desktop, &resources)
+            })
+            .await
+            .map_err(|error| internal(format!("Extension setup task failed: {error}")))?
+            .map_err(|error| invalid_argument(error.to_string()))?;
+            open_target(&folder.join("INSTALL.html"))?;
+            Ok(json!(folder.to_string_lossy()))
+        }
 
-        "moth:app:regenerateToken" => Err(unavailable(
-            "Browser integration is not running in the Tauri desktop build",
-        )),
+        "moth:app:regenerateToken" => {
+            let running = state
+                .ingest
+                .lock()
+                .map(|slot| slot.handle.is_some())
+                .unwrap_or(false);
+            if !running {
+                return Err(unavailable("Browser integration is not running"));
+            }
+            // A fresh token invalidates any extension already paired.
+            update_settings(state, "ingestToken", json!(generate_token()))?;
+            sync_ingest(state).await?;
+            Ok(ingest_info(state))
+        }
 
         "moth:deeplink:status" => Ok(json!({ "registered": false })),
 
@@ -1864,20 +2105,43 @@ fn disk_usage(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
-/// The ingest server is not hosted by the Tauri shell, but the token and port
-/// the settings page shows still come from the persisted settings.
+/// Live view of the ingest server for the settings page. The token is part of
+/// the renderer contract but is never logged.
 fn ingest_info(state: &AppState) -> Value {
     let settings = state
         .settings
         .lock()
         .map(|settings| settings.clone())
         .unwrap_or(Value::Null);
+    let slot = state.ingest.lock().ok();
+    let running_port = slot
+        .as_ref()
+        .and_then(|slot| slot.handle.as_ref().map(|handle| handle.port));
+    let token = slot
+        .as_ref()
+        .and_then(|slot| slot.token.clone())
+        .or_else(|| {
+            settings
+                .get("ingestToken")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     json!({
         "enabled": settings.get("browserIntegration").and_then(Value::as_bool).unwrap_or(false),
-        "running": false,
-        "port": settings.get("ingestPort").and_then(Value::as_u64).unwrap_or(24678),
-        "token": settings.get("ingestToken").and_then(Value::as_str).unwrap_or(""),
-        "extensionPath": "",
+        "running": running_port.is_some(),
+        "port": running_port.unwrap_or_else(|| {
+            settings
+                .get("ingestPort")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+                .unwrap_or(DEFAULT_INGEST_PORT)
+        }),
+        "token": token,
+        "extensionPath": extension_source_dir(&state.paths.resources)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        // The folder watcher does not exist in the Rust rewrite yet.
         "watchedFolders": []
     })
 }
