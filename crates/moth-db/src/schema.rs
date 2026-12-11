@@ -140,6 +140,20 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 
       CREATE INDEX IF NOT EXISTS idx_queue_plans_status_start ON queue_plans(status, starts_at);
     "#,
+},
+Migration {
+    version: 2,
+    name: "download_media_shape_and_destination",
+    // Append-only: v1 already shipped, so the review-request fields it could
+    // not represent are added here. Every column is nullable so existing rows
+    // keep their values untouched.
+    sql: r#"
+      ALTER TABLE downloads ADD COLUMN media_format TEXT;
+      ALTER TABLE downloads ADD COLUMN video_quality INTEGER;
+      ALTER TABLE downloads ADD COLUMN audio_format TEXT;
+      ALTER TABLE downloads ADD COLUMN subtitle_languages TEXT;
+      ALTER TABLE downloads ADD COLUMN destination TEXT;
+    "#,
 }];
 
 const MIGRATION_TABLE: &str = r#"
@@ -215,7 +229,7 @@ mod tests {
     fn creates_the_expected_tables_and_indexes() {
         let dir = TempDir::new("schema-tables");
         let db = Database::open(dir.db_path()).unwrap();
-        assert_eq!(migrate(&db).unwrap(), vec![1]);
+        assert_eq!(migrate(&db).unwrap(), vec![1, 2]);
 
         let tables = table_names(&db);
         for expected in [
@@ -250,12 +264,12 @@ mod tests {
         let dir = TempDir::new("schema-idempotent");
         let db = Database::open(dir.db_path()).unwrap();
 
-        assert_eq!(migrate(&db).unwrap(), vec![1]);
+        assert_eq!(migrate(&db).unwrap(), vec![1, 2]);
         assert!(migrate(&db).unwrap().is_empty());
-        assert_eq!(current_schema_version(&db), 1);
+        assert_eq!(current_schema_version(&db), 2);
         assert_eq!(
             db.query_i64("SELECT COUNT(*) FROM schema_migrations", []).unwrap(),
-            1
+            2
         );
     }
 
@@ -264,19 +278,76 @@ mod tests {
         let dir = TempDir::new("schema-reopen");
         {
             let db = Database::open(dir.db_path()).unwrap();
-            assert_eq!(migrate(&db).unwrap(), vec![1]);
+            assert_eq!(migrate(&db).unwrap(), vec![1, 2]);
             db.checkpoint().unwrap();
         }
 
         let db = Database::open(dir.db_path()).unwrap();
         assert!(migrate(&db).unwrap().is_empty());
-        assert_eq!(current_schema_version(&db), 1);
+        assert_eq!(current_schema_version(&db), 2);
     }
 
     #[test]
     fn current_schema_version_is_zero_before_migration() {
         let db = Database::open_in_memory().unwrap();
         assert_eq!(current_schema_version(&db), 0);
+    }
+
+    #[test]
+    fn upgrading_a_v1_database_keeps_existing_rows() {
+        let dir = TempDir::new("schema-v1-upgrade");
+        let db = Database::open(dir.db_path()).unwrap();
+
+        // Build the exact v1 state: only migration 1 applied and recorded.
+        db.execute_batch(MIGRATION_TABLE).unwrap();
+        db.execute_batch(MIGRATIONS[0].sql).unwrap();
+        db.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_schema', 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO downloads (id, url, filename, temp_path, status, created_at, updated_at)
+             VALUES ('legacy', 'https://example.test/a.bin', 'a.bin', 'a.bin.mothpart', 'completed', 10, 20)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(migrate(&db).unwrap(), vec![2]);
+        assert_eq!(current_schema_version(&db), 2);
+
+        // The old row survived untouched and the new columns default to NULL.
+        let row = db
+            .query_one(
+                "SELECT url, status, file_size, created_at, updated_at,
+                        media_format, video_quality, audio_format, subtitle_languages, destination
+                   FROM downloads WHERE id = 'legacy'",
+                [],
+                |row| {
+                    (
+                        row.get::<_, String>(0).unwrap_or_default(),
+                        row.get::<_, String>(1).unwrap_or_default(),
+                        row.get::<_, i64>(2).unwrap_or_default(),
+                        row.get::<_, i64>(3).unwrap_or_default(),
+                        row.get::<_, i64>(4).unwrap_or_default(),
+                        row.get::<_, Option<String>>(5).unwrap_or_default(),
+                        row.get::<_, Option<i64>>(6).unwrap_or_default(),
+                        row.get::<_, Option<String>>(7).unwrap_or_default(),
+                        row.get::<_, Option<String>>(8).unwrap_or_default(),
+                        row.get::<_, Option<String>>(9).unwrap_or_default(),
+                    )
+                },
+            )
+            .unwrap()
+            .expect("legacy row still present");
+        assert_eq!(row.0, "https://example.test/a.bin");
+        assert_eq!(row.1, "completed");
+        assert_eq!((row.2, row.3, row.4), (0, 10, 20));
+        assert_eq!(row.5, None);
+        assert_eq!(row.6, None);
+        assert_eq!(row.7, None);
+        assert_eq!(row.8, None);
+        assert_eq!(row.9, None);
     }
 
     #[test]

@@ -168,6 +168,17 @@ pub struct Download {
     pub scheduled_start_at: Option<i64>,
     pub connections: Option<u32>,
     pub headers: BTreeMap<String, String>,
+    /// Requested media shape (`video` or `audio`) for a staged media row.
+    pub media_format: Option<String>,
+    /// Height cap requested for a media capture.
+    pub video_quality: Option<u32>,
+    /// Requested audio output (`source` or `mp3`).
+    pub audio_format: Option<String>,
+    /// Subtitle languages to save as sidecar files.
+    pub subtitle_languages: Vec<String>,
+    /// Destination the user asked for, kept so a review round-trip can
+    /// return it even though the transfer path is resolved separately.
+    pub destination: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub started_at: Option<i64>,
@@ -208,9 +219,21 @@ pub struct AddDownloadRequest {
     pub speed_limit: Option<u64>,
     pub upload_speed_limit: Option<u64>,
     pub torrent_files: Option<Vec<usize>>,
+    /// Clears the persisted torrent selection. `torrent_files: None` keeps
+    /// its existing meaning ("all files" on add, "keep current" on
+    /// configure), so going back to all files needs this explicit flag.
+    pub clear_torrent_selection: bool,
     pub scheduled_start_at: Option<i64>,
     pub connections: Option<u32>,
     pub headers: BTreeMap<String, String>,
+    /// Requested media shape for page-URL grabs: `video` or `audio`.
+    pub format: Option<String>,
+    /// Maximum video height requested for media-page captures.
+    pub video_quality: Option<u32>,
+    /// Audio output choice for audio-page grabs: `source` or `mp3`.
+    pub audio_format: Option<String>,
+    /// Optional subtitle languages to save as sidecar files.
+    pub subtitle_languages: Vec<String>,
     /// Base64 `.torrent` bytes for an imported file. Only used with a
     /// BitTorrent source URL; the engine stages it in the managed sidecar.
     #[serde(default)]

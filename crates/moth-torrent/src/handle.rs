@@ -36,6 +36,10 @@ pub struct TorrentProgress {
     pub wanted_size: u64,
     /// Verified bytes of wanted files.
     pub downloaded: u64,
+    /// Verified bytes per file, in engine file-index order, from librqbit's
+    /// `TorrentStats::file_progress` (`per_file_have_bytes`). Empty while the
+    /// initial check has not produced a per-file snapshot yet.
+    pub file_progress: Vec<u64>,
     /// `wanted_size - downloaded`, the field completion is judged on.
     pub left_until_done: u64,
     pub download_rate: u64,
@@ -112,6 +116,7 @@ pub(crate) fn progress_from_stats(
         total_size,
         wanted_size,
         downloaded,
+        file_progress: stats.file_progress.clone(),
         left_until_done,
         download_rate,
         upload_rate,
@@ -317,6 +322,15 @@ mod tests {
             progress_from_stats("x".into(), 100, &stats(TorrentStatsState::Live, 50, 80));
         assert_eq!(progress.downloaded, 50);
         assert_eq!(progress.left_until_done, 0);
+    }
+
+    #[test]
+    fn per_file_progress_is_exposed_in_file_index_order() {
+        let mut snapshot = stats(TorrentStatsState::Live, 10, 7);
+        snapshot.file_progress = vec![3, 4];
+        let progress = progress_from_stats("x".into(), 10, &snapshot);
+        assert_eq!(progress.file_progress, vec![3, 4]);
+        assert_eq!(progress.downloaded, 7);
     }
 
     #[test]

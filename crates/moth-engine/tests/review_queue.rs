@@ -395,3 +395,129 @@ async fn staging_a_magnet_keeps_it_in_review_without_a_probe() {
     assert_eq!(row.status, DownloadStatus::Review);
     assert!(!engine.is_active(&download.id));
 }
+
+#[tokio::test]
+async fn review_round_trip_preserves_media_shape_destination_and_subtitles() {
+    let dir = TempDir::new("media-round-trip");
+    let bytes = payload(16 * 1024);
+    let (url, _server, _server_handle) = serve(bytes.clone()).await;
+    let engine = engine(&dir.0);
+
+    let staged = engine
+        .stage_download(AddDownloadRequest {
+            url: url.clone(),
+            destination: Some("D:/downloads/requested".into()),
+            format: Some("video".into()),
+            video_quality: Some(1080),
+            audio_format: Some("mp3".into()),
+            subtitle_languages: vec!["en".into(), "es".into()],
+            ..AddDownloadRequest::default()
+        })
+        .expect("stage");
+
+    let reconstructed = engine.get_review_request(&staged.id).expect("request");
+    assert_eq!(
+        reconstructed.destination.as_deref(),
+        Some("D:/downloads/requested")
+    );
+    assert_eq!(reconstructed.format.as_deref(), Some("video"));
+    assert_eq!(reconstructed.video_quality, Some(1080));
+    assert_eq!(reconstructed.audio_format.as_deref(), Some("mp3"));
+    assert_eq!(reconstructed.subtitle_languages, vec!["en", "es"]);
+
+    engine
+        .configure_review(
+            &staged.id,
+            AddDownloadRequest {
+                destination: Some("D:/downloads/other".into()),
+                format: Some("audio".into()),
+                video_quality: Some(480),
+                audio_format: Some("source".into()),
+                subtitle_languages: vec!["de".into()],
+                ..reconstructed
+            },
+        )
+        .expect("configure");
+
+    let reread = engine.get_review_request(&staged.id).expect("reread");
+    assert_eq!(reread.destination.as_deref(), Some("D:/downloads/other"));
+    assert_eq!(reread.format.as_deref(), Some("audio"));
+    assert_eq!(reread.video_quality, Some(480));
+    assert_eq!(reread.audio_format.as_deref(), Some("source"));
+    assert_eq!(reread.subtitle_languages, vec!["de".to_owned()]);
+
+    engine.run_review_lookup(&staged.id).await.expect("lookup");
+    engine
+        .start_review_download(&staged.id)
+        .await
+        .expect("start");
+    assert!(engine.wait_until_idle(Duration::from_secs(15)).await);
+
+    // Leaving review does not drop the requested shape or destination.
+    let row = snapshot_of(&engine, &staged.id).download;
+    assert_eq!(
+        row.status,
+        DownloadStatus::Completed,
+        "error: {:?} {:?}",
+        row.error_code,
+        row.error_message
+    );
+    assert_eq!(row.media_format.as_deref(), Some("audio"));
+    assert_eq!(row.video_quality, Some(480));
+    assert_eq!(row.audio_format.as_deref(), Some("source"));
+    assert_eq!(row.subtitle_languages, vec!["de".to_owned()]);
+    assert_eq!(row.destination.as_deref(), Some("D:/downloads/other"));
+}
+
+#[tokio::test]
+async fn torrent_selection_survives_default_configure_and_clears_explicitly() {
+    let dir = TempDir::new("torrent-clear");
+    let engine = engine(&dir.0);
+    let url = format!("magnet:?xt=urn:btih:{}&dn=Example", "0".repeat(40));
+
+    let staged = engine
+        .stage_download(AddDownloadRequest {
+            url: url.clone(),
+            torrent_files: Some(vec![0]),
+            ..AddDownloadRequest::default()
+        })
+        .expect("stage");
+    assert_eq!(staged.torrent_files, Some(vec![0]));
+
+    // `torrent_files: None` keeps the current selection.
+    engine
+        .configure_review(
+            &staged.id,
+            AddDownloadRequest {
+                url: url.clone(),
+                ..AddDownloadRequest::default()
+            },
+        )
+        .expect("configure");
+    assert_eq!(
+        engine
+            .get_review_request(&staged.id)
+            .expect("request")
+            .torrent_files,
+        Some(vec![0])
+    );
+
+    // The explicit flag clears it back to "all files".
+    engine
+        .configure_review(
+            &staged.id,
+            AddDownloadRequest {
+                url,
+                clear_torrent_selection: true,
+                ..AddDownloadRequest::default()
+            },
+        )
+        .expect("clear");
+    assert_eq!(
+        engine
+            .get_review_request(&staged.id)
+            .expect("request")
+            .torrent_files,
+        None
+    );
+}

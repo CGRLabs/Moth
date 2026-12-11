@@ -321,6 +321,35 @@ pub(crate) fn torrent_files_from(value: ValueRef<'_>) -> Option<Vec<usize>> {
     Some(files)
 }
 
+/// `subtitle_languages` is a JSON array of language tags. Anything else -
+/// wrong type, invalid JSON, a BLOB - falls back to an empty list.
+pub(crate) fn subtitle_languages_from(value: ValueRef<'_>) -> Vec<String> {
+    let ValueRef::Text(bytes) = value else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        tracing::warn!("Corrupt subtitle_languages JSON (invalid UTF-8); using empty list");
+        return Vec::new();
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => {
+            tracing::warn!("Corrupt subtitle_languages JSON; using empty list");
+            Vec::new()
+        }
+    }
+}
+
+fn subtitle_languages_json(languages: &[String]) -> Value {
+    Value::Text(serde_json::to_string(languages).unwrap_or_else(|_| "[]".to_owned()))
+}
+
 // --- downloads --------------------------------------------------------------
 
 /// Column list as an array, so the placeholder string can be derived from it.
@@ -358,6 +387,11 @@ pub(crate) const DOWNLOAD_COLUMN_LIST: &[&str] = &[
     "updated_at",
     "started_at",
     "completed_at",
+    "media_format",
+    "video_quality",
+    "audio_format",
+    "subtitle_languages",
+    "destination",
 ];
 
 const DOWNLOAD_UPSERT_SKIP: &[&str] = &["id", "created_at"];
@@ -400,6 +434,11 @@ pub fn row_to_download(row: &Row<'_>) -> Download {
         scheduled_start_at: col_opt_i64(row, "scheduled_start_at"),
         connections: col_opt_u32(row, "connections"),
         headers: headers_from(raw_value(row, "headers")),
+        media_format: col_opt_text(row, "media_format"),
+        video_quality: col_opt_u32(row, "video_quality"),
+        audio_format: col_opt_text(row, "audio_format"),
+        subtitle_languages: subtitle_languages_from(raw_value(row, "subtitle_languages")),
+        destination: col_opt_text(row, "destination"),
         created_at: col_i64(row, "created_at", 0),
         updated_at: col_i64(row, "updated_at", 0),
         started_at: col_opt_i64(row, "started_at"),
@@ -453,6 +492,13 @@ fn download_params(download: &Download) -> Vec<Value> {
         value_i64(download.updated_at),
         value_opt_i64(download.started_at),
         value_opt_i64(download.completed_at),
+        value_owned_opt_text(&download.media_format),
+        download
+            .video_quality
+            .map_or(Value::Null, |value| value_i64(i64::from(value))),
+        value_owned_opt_text(&download.audio_format),
+        subtitle_languages_json(&download.subtitle_languages),
+        value_owned_opt_text(&download.destination),
     ]
 }
 
@@ -602,6 +648,13 @@ impl DownloadPatch {
         )
     }
 
+    /// Writes NULL, which means "all files wanted". [`Self::torrent_files`]
+    /// with `None` does the same, but the explicit name keeps call sites that
+    /// mean to clear readable; `None` elsewhere keeps meaning "unspecified".
+    pub fn clear_torrent_selection(self) -> Self {
+        self.set("torrent_files", Value::Null)
+    }
+
     pub fn quota_bytes(self, value: Option<u64>) -> Self {
         self.set("quota_bytes", value_opt_u64(value))
     }
@@ -622,6 +675,32 @@ impl DownloadPatch {
             "headers",
             Value::Text(serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())),
         )
+    }
+
+    pub fn media_format(self, value: Option<&str>) -> Self {
+        self.set("media_format", value_opt_text(value))
+    }
+
+    pub fn video_quality(self, value: Option<u32>) -> Self {
+        self.set(
+            "video_quality",
+            value.map_or(Value::Null, |value| value_i64(i64::from(value))),
+        )
+    }
+
+    pub fn audio_format(self, value: Option<&str>) -> Self {
+        self.set("audio_format", value_opt_text(value))
+    }
+
+    pub fn subtitle_languages(self, value: Option<&[String]>) -> Self {
+        self.set(
+            "subtitle_languages",
+            value.map_or(Value::Null, subtitle_languages_json),
+        )
+    }
+
+    pub fn destination(self, value: Option<&str>) -> Self {
+        self.set("destination", value_opt_text(value))
     }
 
     pub fn started_at(self, value: Option<i64>) -> Self {
@@ -1328,6 +1407,11 @@ mod tests {
             scheduled_start_at: None,
             connections: Some(4),
             headers: BTreeMap::from([("User-Agent".to_owned(), "Moth".to_owned())]),
+            media_format: Some("video".to_owned()),
+            video_quality: Some(1080),
+            audio_format: Some("mp3".to_owned()),
+            subtitle_languages: vec!["en".to_owned(), "es".to_owned()],
+            destination: Some("C:/downloads".to_owned()),
             created_at: 1_000,
             updated_at: 1_000,
             started_at: None,
@@ -1391,6 +1475,70 @@ mod tests {
 
         repo.remove("dl-1").unwrap();
         assert!(repo.get("dl-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn download_patch_round_trips_media_shape_and_clears_torrent_selection() {
+        let (_dir, db) = test_db("repo-download-media-shape");
+        let repo = DownloadRepository::new(&db);
+        repo.insert(&sample_download("dl-media")).unwrap();
+
+        repo.update(
+            "dl-media",
+            &DownloadPatch::new()
+                .media_format(Some("audio"))
+                .video_quality(Some(480))
+                .audio_format(Some("source"))
+                .subtitle_languages(Some(&["de".to_owned(), "fr".to_owned()]))
+                .destination(Some("D:/elsewhere")),
+        )
+        .unwrap();
+
+        let loaded = repo.get("dl-media").unwrap().unwrap();
+        assert_eq!(loaded.media_format.as_deref(), Some("audio"));
+        assert_eq!(loaded.video_quality, Some(480));
+        assert_eq!(loaded.audio_format.as_deref(), Some("source"));
+        assert_eq!(loaded.subtitle_languages, vec!["de".to_owned(), "fr".to_owned()]);
+        assert_eq!(loaded.destination.as_deref(), Some("D:/elsewhere"));
+
+        // Clearing the torrent selection writes NULL, which means all files.
+        assert_eq!(loaded.torrent_files, Some(vec![0, 2]));
+        repo.update("dl-media", &DownloadPatch::new().clear_torrent_selection())
+            .unwrap();
+        assert_eq!(repo.get("dl-media").unwrap().unwrap().torrent_files, None);
+
+        // Cleared media columns read back as their defensive defaults.
+        repo.update(
+            "dl-media",
+            &DownloadPatch::new()
+                .media_format(None)
+                .video_quality(None)
+                .audio_format(None)
+                .subtitle_languages(None)
+                .destination(None),
+        )
+        .unwrap();
+        let cleared = repo.get("dl-media").unwrap().unwrap();
+        assert_eq!(cleared.media_format, None);
+        assert_eq!(cleared.video_quality, None);
+        assert_eq!(cleared.audio_format, None);
+        assert!(cleared.subtitle_languages.is_empty());
+        assert_eq!(cleared.destination, None);
+    }
+
+    #[test]
+    fn corrupt_subtitle_json_falls_back_to_an_empty_list() {
+        let (_dir, db) = test_db("repo-download-subtitles-corrupt");
+        let repo = DownloadRepository::new(&db);
+        repo.insert(&sample_download("dl-bad-subtitles")).unwrap();
+        db.execute(
+            "UPDATE downloads SET subtitle_languages = ? WHERE id = ?",
+            rusqlite::params!["{\"not\":\"an array\"}", "dl-bad-subtitles"],
+        )
+        .unwrap();
+
+        let stored = repo.get("dl-bad-subtitles").unwrap().unwrap();
+        assert!(stored.subtitle_languages.is_empty());
     }
 
     #[test]

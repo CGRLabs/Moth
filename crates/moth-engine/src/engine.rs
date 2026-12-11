@@ -33,8 +33,8 @@ use moth_torrent::{
 };
 use sha2::{Digest, Sha256};
 use moth_video::{
-    EnsureHelpersOptions, HttpHelperSource, MediaSubtitleTrack, ProcessDownloadRunner,
-    StdProcessRunner,
+    AudioOutputFormat, EnsureHelpersOptions, HttpHelperSource, MediaSubtitleTrack,
+    ProcessDownloadRunner, StdProcessRunner, VideoCaptureFormat,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::sync::Mutex as AsyncMutex;
@@ -264,10 +264,10 @@ impl DownloadEngine {
 
     /// Adds a media-page request and queues it.
     ///
-    /// `options` carries what the Rust `AddDownloadRequest` does not: format,
-    /// quality, audio format and subtitle languages. YouTube pages are owned
-    /// by the yt-dlp task; other pages are resolved to a direct stream before
-    /// the ordinary HTTP transfer starts.
+    /// `options` carries the media shape when the caller did not put it in the
+    /// request; explicit request fields win. YouTube pages are owned by the
+    /// yt-dlp task; other pages are resolved to a direct stream before the
+    /// ordinary HTTP transfer starts.
     pub fn add_media(
         &self,
         request: AddDownloadRequest,
@@ -363,6 +363,11 @@ impl DownloadEngine {
             scheduled_start_at: request.scheduled_start_at,
             connections: request.connections,
             headers: request.headers,
+            media_format: request.format,
+            video_quality: request.video_quality,
+            audio_format: request.audio_format,
+            subtitle_languages: request.subtitle_languages,
+            destination: request.destination,
             created_at: now,
             updated_at: now,
             started_at: None,
@@ -397,12 +402,11 @@ impl DownloadEngine {
 
     /// Rebuilds the add request for a row awaiting review.
     ///
-    /// The persisted row cannot represent every field of the TypeScript
-    /// request: the media shape (`format`, `videoQuality`, `audioFormat`,
-    /// `subtitleLanguages`, `namingTemplate`, `embedMetadata`), `sourceKind`,
-    /// an explicitly requested `destination` (only the resolved path is
-    /// stored) and the imported `.torrent` payload (the staged sidecar is
-    /// authoritative) are not returned. Callers re-apply their own defaults.
+    /// The media shape and the requested destination are persisted on the row
+    /// (migration v2), so they round-trip here. What still cannot be returned:
+    /// `namingTemplate`/`embedMetadata` (not stored), `sourceKind` (the engine
+    /// re-derives it) and the imported `.torrent` payload (the staged sidecar
+    /// is authoritative). Callers re-apply their own defaults for those.
     pub fn get_review_request(&self, id: &str) -> Result<AddDownloadRequest, EngineError> {
         let download = self.require_download(id)?;
         if download.status != DownloadStatus::Review {
@@ -413,7 +417,7 @@ impl DownloadEngine {
             url: download.url,
             filename: (!download.filename.is_empty()).then_some(download.filename),
             category: Some(download.category),
-            destination: None,
+            destination: download.destination,
             expected_checksum: download
                 .expected_checksum
                 .as_ref()
@@ -422,9 +426,14 @@ impl DownloadEngine {
             speed_limit: download.speed_limit,
             upload_speed_limit: download.upload_speed_limit,
             torrent_files: download.torrent_files,
+            clear_torrent_selection: false,
             scheduled_start_at: download.scheduled_start_at,
             connections: if torrent { None } else { download.connections },
             headers: download.headers,
+            format: download.media_format,
+            video_quality: download.video_quality,
+            audio_format: download.audio_format,
+            subtitle_languages: download.subtitle_languages,
             torrent_metainfo: None,
         })
     }
@@ -434,8 +443,10 @@ impl DownloadEngine {
     ///
     /// `torrent_metainfo` is rejected because an imported payload is staged by
     /// [`Self::stage_download`]. `torrent_files: None` means "keep the current
-    /// selection": the Rust request cannot distinguish an absent field from an
-    /// explicit null, so a selection is never cleared here.
+    /// selection"; set `clear_torrent_selection` to go back to all files.
+    /// Media-shape fields are written as given: an omitted field clears it,
+    /// exactly like `speed_limit`, so callers round-trip
+    /// [`Self::get_review_request`] when they only mean to change one thing.
     pub fn configure_review(
         &self,
         id: &str,
@@ -472,9 +483,15 @@ impl DownloadEngine {
             speed_limit,
             upload_speed_limit,
             torrent_files,
+            clear_torrent_selection,
             scheduled_start_at,
             connections,
             headers: request_headers_map,
+            destination,
+            format,
+            video_quality,
+            audio_format,
+            subtitle_languages,
             ..
         } = request;
         let mut headers = current.headers.clone();
@@ -490,6 +507,15 @@ impl DownloadEngine {
             .upload_speed_limit(upload_speed_limit)
             .scheduled_start_at(scheduled_start_at)
             .headers(&headers)
+            .media_format(format.as_deref())
+            .video_quality(video_quality)
+            .audio_format(audio_format.as_deref())
+            .subtitle_languages(Some(&subtitle_languages))
+            .destination(if torrent {
+                None
+            } else {
+                destination.as_deref()
+            })
             .connections(if torrent {
                 None
             } else {
@@ -503,7 +529,9 @@ impl DownloadEngine {
         if let Some(filename) = filename.filter(|name| !name.is_empty()) {
             patch = patch.filename(&filename);
         }
-        if let Some(files) = torrent_files {
+        if clear_torrent_selection {
+            patch = patch.clear_torrent_selection();
+        } else if let Some(files) = torrent_files {
             patch = patch.torrent_files(Some(&files));
         }
         self.patch(id, &patch)?;
@@ -641,6 +669,27 @@ impl DownloadEngine {
         let now = now_ms();
         let id = uuid::Uuid::new_v4().to_string();
         let priority = self.next_priority()?;
+        // `add_media` carries the media shape in MediaRequestOptions rather
+        // than the request; persist whichever form the caller supplied.
+        let media_shape = media.as_ref();
+        let media_format = request
+            .format
+            .clone()
+            .or_else(|| media_shape.map(|options| media_format_str(options.format).to_owned()));
+        let video_quality = request
+            .video_quality
+            .or_else(|| media_shape.map(|options| options.video_quality));
+        let audio_format = request.audio_format.clone().or_else(|| {
+            media_shape.map(|options| audio_format_str(options.audio_format).to_owned())
+        });
+        let subtitle_languages = if request.subtitle_languages.is_empty() {
+            media_shape
+                .map(|options| options.subtitle_languages.clone())
+                .unwrap_or_default()
+        } else {
+            request.subtitle_languages.clone()
+        };
+        let destination = request.destination.clone();
         let mut download = Download {
             id: id.clone(),
             url: request.url,
@@ -675,6 +724,11 @@ impl DownloadEngine {
             scheduled_start_at: request.scheduled_start_at,
             connections: request.connections,
             headers: request.headers,
+            media_format,
+            video_quality,
+            audio_format,
+            subtitle_languages,
+            destination,
             created_at: now,
             updated_at: now,
             started_at: None,
@@ -1242,10 +1296,11 @@ impl DownloadEngine {
     /// Lists the files of a torrent download from its staged metainfo.
     ///
     /// `wanted` follows the persisted `torrent_files` selection (`None` = all
-    /// files). Per-file `downloaded` bytes come from a parked torrent when one
-    /// is reachable: a live torrent's handle belongs to its task, and
-    /// `moth-torrent` does not expose per-file progress, so files of a running
-    /// or partially downloaded torrent report 0 until the selection completes.
+    /// files). Per-file `downloaded` bytes come from librqbit's
+    /// `TorrentStats::file_progress` (verified bytes per file, in engine file
+    /// order) when a parked torrent is reachable. A live torrent's handle
+    /// belongs to its task, so its files fall back to 0 (or, for a one-file
+    /// torrent, the aggregate verified bytes) until it is parked again.
     ///
     /// Returns `Ok(None)` for non-torrent rows and before metainfo is staged
     /// (for example a magnet that has never resolved).
@@ -1272,6 +1327,11 @@ impl DownloadEngine {
                         0
                     } else if complete {
                         file.length
+                    } else if let Some(bytes) = progress
+                        .as_ref()
+                        .and_then(|progress| progress.file_progress.get(file.index))
+                    {
+                        (*bytes).min(file.length)
                     } else if single_file {
                         // For a one-file torrent the aggregate verified bytes
                         // are exactly this file's bytes.
@@ -1732,12 +1792,12 @@ impl DownloadEngine {
 
     /// Probes a staged row and records what the server said.
     ///
-    /// Classification uses the same rules as the Add dialog: torrent sources
+    /// Classifies the row like the Add dialog: torrent sources
     /// are never probed; a page-shaped URL whose response is a document is a
     /// media page (an `other` category becomes Video); everything else is a
-    /// direct file. The Rust request has no media-shape fields, so a media
-    /// page cannot be rerouted into the video pipeline from here - the row
-    /// stays in Review for the user to decide.
+    /// direct file. The media shape stored on the row is not applied here, so
+    /// a media page cannot be rerouted into the video pipeline from the
+    /// lookup - the row stays in Review for the user to decide.
     async fn lookup_review_download(&self, id: &str) -> Result<(), EngineError> {
         let initial = match self.require_download(id) {
             Ok(download) => download,
@@ -2658,6 +2718,22 @@ fn request_headers(headers: &std::collections::BTreeMap<String, String>) -> Resp
         map.insert(header_name, header_value);
     }
     map
+}
+
+/// Persisted spelling of a media capture format.
+fn media_format_str(format: VideoCaptureFormat) -> &'static str {
+    match format {
+        VideoCaptureFormat::Video => "video",
+        VideoCaptureFormat::Audio => "audio",
+    }
+}
+
+/// Persisted spelling of an audio output format.
+fn audio_format_str(format: AudioOutputFormat) -> &'static str {
+    match format {
+        AudioOutputFormat::Mp3 => "mp3",
+        AudioOutputFormat::Source => "source",
+    }
 }
 
 fn now_ms() -> i64 {
