@@ -175,7 +175,20 @@ pub fn run() {
 async fn init_state(
     app: &AppHandle,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let data_dir = app.path().app_data_dir()?;
+    // Portable mode: a `portable` marker next to the executable keeps the
+    // database, artwork and logs inside that folder instead of AppData, so the
+    // whole app can live on a USB stick.
+    let executable_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let portable_dir = executable_dir
+        .as_ref()
+        .filter(|dir| dir.join("portable").exists())
+        .map(|dir| dir.join("data"));
+    let data_dir = match portable_dir {
+        Some(dir) => dir,
+        None => app.path().app_data_dir()?,
+    };
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("moth.db");
     let db = Database::open(&db_path)?;
