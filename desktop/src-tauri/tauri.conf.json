@@ -28,6 +28,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "../extension-resources/chrome/": "browser-extension/chrome/",
+      "../extension-resources/firefox/": "browser-extension/firefox/",
+      "../extension-resources/setup-guide/": "browser-extension/setup-guide/",
+      "../extension-resources/README.md": "browser-extension/README.md",
+      "../extension-resources/tiri.crx": "browser-extension/tiri.crx",
+      "../extension-resources/extension-id.txt": "browser-extension/extension-id.txt"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

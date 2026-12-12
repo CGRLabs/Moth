@@ -33,6 +33,7 @@ use moth_ingest::{
     DEFAULT_INGEST_PORT, IngestConfig, IngestHandle, ensure_token, generate_token,
     start_ingest_server,
 };
+use moth_ingest::watcher::{DetectedDownload, FolderWatcher, FolderWatcherConfig};
 use moth_media_service::{
     MediaMetadataPatch, MediaService, MediaServiceOptions, MediaWriteOutcome,
 };
@@ -84,6 +85,8 @@ pub struct AppState {
 struct IngestSlot {
     handle: Option<IngestHandle>,
     token: Option<String>,
+    /// Folder watcher for browser downloads, owned alongside the endpoint.
+    watcher: Option<FolderWatcher>,
 }
 
 #[derive(Clone)]
@@ -153,6 +156,7 @@ pub fn run() {
             {
                 eprintln!("Moth: could not sync browser integration: {error}");
             }
+            maybe_auto_install_extension(app.state::<AppState>().inner());
             start_event_forwarder(&handle);
             Ok(())
         })
@@ -166,6 +170,8 @@ pub fn run() {
                 if let Ok(mut slot) = state.ingest.lock() {
                     slot.handle.take();
                     slot.token = None;
+                    // Dropping the watcher stops its worker thread.
+                    slot.watcher = None;
                 }
             }
         }
@@ -282,11 +288,23 @@ async fn init_state(
         .app_log_dir()
         .unwrap_or_else(|_| data_dir.join("logs"));
     // Packaged resources carry the browser extension; in a dev build this is
-    // the executable directory, where no extension assets exist yet.
-    let resources_dir = app
+    // the executable directory, where no extension assets exist yet, so fall
+    // back to the checkout (extension_install also probes extension-resources).
+    let mut resources_dir = app
         .path()
         .resource_dir()
         .unwrap_or_else(|_| data_dir.clone());
+    if !resources_dir.join("browser-extension").is_dir() {
+        let dev_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        if dev_root
+            .join("extension-resources")
+            .join("chrome")
+            .join("manifest.json")
+            .is_file()
+        {
+            resources_dir = dev_root;
+        }
+    }
     let http = HttpClient::new()?;
 
     Ok(AppState {
@@ -406,6 +424,9 @@ fn extension_env(state: &AppState) -> ExtensionEnv {
 /// or token changed, and stops it when disabled. A failed start disables the
 /// setting rather than leaving the UI claiming a server that is not running.
 async fn sync_ingest(state: &AppState) -> Result<(), Value> {
+    // The folder watcher is independent of the HTTP endpoint: it is its own
+    // opt-in setting and keeps working when browser integration is off.
+    sync_watcher(state)?;
     let settings = state
         .settings
         .lock()
@@ -507,8 +528,159 @@ async fn sync_ingest(state: &AppState) -> Result<(), Value> {
     }
 }
 
-fn transfer_settings(settings: &Value, download_dir: &Path) -> TransferSettings {
-    let number = |key: &str| settings.get(key).and_then(Value::as_u64);
+/// Reconciles the download-folder watcher with `watchDownloadFolder`.
+///
+/// Watching is independent of the HTTP endpoint: it is its own opt-in setting
+/// and keeps working when browser integration is off.
+fn sync_watcher(state: &AppState) -> Result<(), Value> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| internal("Settings lock poisoned"))?
+        .clone();
+    let enabled = settings
+        .get("watchDownloadFolder")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let download_dir = settings
+        .get("downloadDirectory")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let desired: Vec<PathBuf> = if enabled {
+        download_dir.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut slot = state
+        .ingest
+        .lock()
+        .map_err(|_| internal("Ingest lock poisoned"))?;
+    if slot
+        .watcher
+        .as_ref()
+        .is_some_and(|watcher| watcher.folders() == desired.as_slice())
+    {
+        return Ok(());
+    }
+    // Dropping stops the worker thread.
+    slot.watcher = None;
+    if desired.is_empty() {
+        return Ok(());
+    }
+    let engine = state.engine.clone();
+    let callback: moth_ingest::watcher::DetectCallback = Arc::new(move |detected| {
+        adopt_watched_download(&engine, detected);
+    });
+    slot.watcher = Some(FolderWatcher::start(
+        FolderWatcherConfig {
+            enabled: true,
+            folders: desired,
+            ..FolderWatcherConfig::default()
+        },
+        callback,
+    ));
+    Ok(())
+}
+
+/// A finished browser download has no recoverable source URL: that lives only
+/// in the browser's history database. A `.torrent` file is the one artefact the
+/// engine can genuinely adopt, by importing it as a BitTorrent source; for
+/// anything else, fabricating a URL would lie about what was downloaded.
+fn adopt_watched_download(engine: &DownloadEngine, detected: DetectedDownload) {
+    let is_torrent = detected
+        .path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("torrent"));
+    if !is_torrent {
+        eprintln!(
+            "Moth: browser download finished at {} ({} bytes); its source URL is only in the browser's history",
+            detected.path.display(),
+            detected.size
+        );
+        return;
+    }
+    let outcome = (|| -> Result<Download, EngineError> {
+        let bytes = std::fs::read(&detected.path).map_err(|error| {
+            EngineError::new(
+                ErrorCode::Internal,
+                format!("Could not read {}: {error}", detected.path.display()),
+            )
+        })?;
+        let digest = hash_bytes(&bytes, ChecksumAlgorithm::Sha256);
+        engine.add(AddDownloadRequest {
+            url: format!("moth-torrent-file:{digest}"),
+            torrent_metainfo: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            ..AddDownloadRequest::default()
+        })
+    })();
+    match outcome {
+        Ok(download) => eprintln!(
+            "Moth: adopted the browser's .torrent download {} as {}",
+            detected.path.display(),
+            download.id
+        ),
+        Err(error) => eprintln!(
+            "Moth: could not adopt the browser's .torrent download {}: {error}",
+            detected.path.display()
+        ),
+    }
+}
+
+/// First-run convenience: register the packaged extension with every detected
+/// Chromium browser once, so the user does not have to find the button. The
+/// marker records the identity that was registered; a new extension version or
+/// ID re-runs it, and no detected browser leaves it armed for the next launch.
+fn maybe_auto_install_extension(state: &AppState) {
+    let enabled = state
+        .settings
+        .lock()
+        .map(|settings| {
+            settings
+                .get("browserIntegration")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    let env = extension_env(state);
+    let Ok(Some(identity)) = read_extension_identity(&env.resources_dir) else {
+        return;
+    };
+    let marker_path = state.paths.user_data.join("extension-auto-install.json");
+    let marker = std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let already = marker.as_ref().is_some_and(|marker| {
+        marker.get("extensionId").and_then(Value::as_str) == Some(identity.id.as_str())
+            && marker.get("version").and_then(Value::as_str) == Some(identity.version.as_str())
+    });
+    if already {
+        return;
+    }
+    let mut writer = RegExeWriter::new();
+    match install_extension(&env, &[], &mut writer, &|path| path.exists()) {
+        Ok(result) => {
+            let registered = result.results.iter().filter(|entry| entry.ok).count();
+            if registered > 0 {
+                let marker = json!({
+                    "extensionId": identity.id,
+                    "version": identity.version,
+                    "registeredAt": now_ms()
+                });
+                let _ = std::fs::write(&marker_path, marker.to_string());
+                eprintln!("Moth: registered the browser extension with {registered} browser(s)");
+            }
+        }
+        Err(error) => eprintln!("Moth: automatic extension registration failed: {error}"),
+    }
+}
+
+fn transfer_settings(settings: &Value, download_dir: &Path) -> TransferSettings {    let number = |key: &str| settings.get(key).and_then(Value::as_u64);
     TransferSettings {
         download_directory: download_dir.to_path_buf(),
         auto_categorize: settings
@@ -2154,8 +2326,17 @@ fn ingest_info(state: &AppState) -> Value {
         "extensionPath": extension_source_dir(&state.paths.resources)
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        // The folder watcher does not exist in the Rust rewrite yet.
-        "watchedFolders": []
+        "watchedFolders": slot
+            .as_ref()
+            .and_then(|slot| slot.watcher.as_ref())
+            .map(|watcher| {
+                watcher
+                    .folders()
+                    .iter()
+                    .map(|folder| folder.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     })
 }
 
@@ -2357,4 +2538,47 @@ fn not_implemented() -> Value {
         "message": "Not implemented in the Rust rewrite yet",
         "retryable": false
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moth_ingest::extension_install::RegistryWriter;
+
+    /// Never touches the machine's registry: no writes, no reads.
+    struct NoRegistry;
+
+    impl RegistryWriter for NoRegistry {
+        fn write_value(&mut self, _key: &str, _name: &str, _value: &str) -> Result<(), String> {
+            Err("tests never write to the registry".to_string())
+        }
+
+        fn read_value(&mut self, _key: &str, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn packaged_extension_assets_are_discoverable_from_the_checkout() {
+        let desktop_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let env = ExtensionEnv {
+            app_data_dir: std::env::temp_dir().join("moth-desktop-extension-test"),
+            resources_dir: desktop_root.clone(),
+            local_app_data: std::env::temp_dir(),
+        };
+        let identity = read_extension_identity(&env.resources_dir)
+            .expect("read extension identity")
+            .expect("the checkout ships a packed extension");
+        let recorded =
+            std::fs::read_to_string(desktop_root.join("extension-resources").join("extension-id.txt"))
+                .expect("extension-id.txt");
+        assert_eq!(identity.id, recorded.trim());
+
+        let status = extension_status(&env, &mut NoRegistry, &|_: &Path| false);
+        assert!(status.supported);
+        assert!(status.packaged, "status must report the packaged assets");
+        assert_eq!(status.extension_id.as_deref(), Some(identity.id.as_str()));
+        assert!(extension_source_dir(&env.resources_dir)
+            .is_some_and(|dir| dir.join("manifest.json").is_file()));
+    }
 }

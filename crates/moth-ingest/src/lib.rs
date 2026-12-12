@@ -11,6 +11,7 @@ mod redact;
 mod server;
 mod token;
 mod validate;
+pub mod watcher;
 
 pub use redact::{public_download, redact_url};
 pub use server::{DEFAULT_INGEST_PORT, IngestConfig, IngestHandle, start_ingest_server};

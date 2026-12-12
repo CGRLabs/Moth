@@ -307,11 +307,13 @@ pub fn validate_crx_path(path: &Path) -> Result<(), ExtensionInstallError> {
 // --- app data & resources -------------------------------------------------------
 
 /// The packed artefacts live under `<resources>/browser-extension` in a
-/// packaged build; development trees keep `browser-extension` beside it.
+/// packaged build; development trees keep `browser-extension` (or the Tauri
+/// shell's `extension-resources`) beside it.
 pub fn candidate_asset_dirs(resources_dir: &Path) -> Vec<PathBuf> {
     vec![
         resources_dir.join("browser-extension"),
         resources_dir.join("..").join("browser-extension"),
+        resources_dir.join("extension-resources"),
     ]
 }
 
@@ -319,7 +321,7 @@ fn find_asset(resources_dir: &Path, relative: &Path) -> Option<PathBuf> {
     candidate_asset_dirs(resources_dir)
         .into_iter()
         // Segments are constants, never renderer input, so the join cannot
-        // escape one of the two known asset roots.
+        // escape one of the known asset roots.
         .map(|dir| dir.join(relative))
         .find(|candidate| candidate.is_file())
 }
