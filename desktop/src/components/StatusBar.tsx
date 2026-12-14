@@ -27,7 +27,7 @@ export function StatusBar({ stats, version, activeConnections, freeBytes, onOpen
   const failed = stats?.failedDownloads ?? 0
 
   return (
-    <footer className="flex h-9 shrink-0 items-center gap-2.5 border-t border-line bg-[color:var(--surface-2)] px-3 text-[11px] text-muted sm:gap-3">
+    <footer className="flex h-9 shrink-0 items-center gap-2.5 border-t border-line bg-[color:var(--surface-2)] px-3 text-[11.5px] text-muted sm:gap-3">
       {stats?.globalSpeedLimit ? (
         <span className="font-mono tabular-nums text-[color:var(--color-info)]">
           cap {formatRate(stats.globalSpeedLimit)}
@@ -116,7 +116,7 @@ export function CompletionBanner({
         {notice.kind === 'error' ? <IconAlert size={15} /> : <IconCheck size={15} />}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block text-[11px] font-semibold uppercase tracking-wider text-ink">
+        <span className="block text-[11.5px] font-semibold uppercase tracking-wider text-ink">
           {notice.title}
         </span>
         <span className="block truncate text-xs text-ink-2" title={notice.message}>
@@ -169,7 +169,7 @@ export function Toasts({
                 <IconClock size={12} />
               )}
             </span>
-            <span className="selectable min-w-0 truncate text-[11px] text-ink-2">{toast.message}</span>
+            <span className="selectable min-w-0 truncate text-[11.5px] text-ink-2">{toast.message}</span>
             <IconClose size={11} className="shrink-0 text-muted" />
           </button>
         ))}

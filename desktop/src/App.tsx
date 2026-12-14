@@ -13,6 +13,8 @@ import type { AddDownloadRequest, DownloadCategory, DownloadSnapshot } from '@sh
 import { useMothStore, describe } from './hooks/useMothStore.js'
 import { Header } from './components/Header.js'
 import { Sidebar, type FileCategoryFilter, type SidebarView } from './components/Sidebar.js'
+import { IconPause, IconPlay, IconRefresh, IconTrash } from './components/Icons.js'
+import { LogoThumb } from './components/LogoThumb.js'
 import { DownloadRow } from './components/DownloadRow.js'
 import { DownloadGroupRow } from './components/DownloadGroupRow.js'
 import { DownloadedFilesView } from './components/DownloadedFilesView.js'
@@ -549,10 +551,6 @@ export function App(): React.ReactElement {
           setFileCategoryFilter(category)
           setLibraryView('files')
         }}
-        onPauseAll={onPauseAll}
-        onResumeAll={onResumeAll}
-        onClearCompleted={onClearCompleted}
-        onRescan={onRescan}
         onOpenSettings={() => setShowSettings(true)}
         disk={disk}
         huggingFaceEnabled={settings?.huggingFaceIntegration !== false}
@@ -579,10 +577,10 @@ export function App(): React.ReactElement {
 
         <div className={`shrink-0 border-b border-line bg-[color:var(--surface-2)] px-4 ${hasActiveTransfer || peakSpeed > 0 ? 'py-2' : 'py-1.5'}`}>
           <div className="mb-1 flex items-baseline justify-between">
-            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            <h2 className="text-[11.5px] font-semibold uppercase tracking-wider text-muted">
               Network activity
             </h2>
-            <span className="font-mono text-[11.5px] tabular-nums text-muted">
+            <span className="font-mono text-[12px] tabular-nums text-muted">
               <span className="font-semibold text-ink-2">{formatRate(currentSpeed)}</span>{' '}
               · peak {formatRate(peakSpeed)} · last 60s
             </span>
@@ -596,7 +594,7 @@ export function App(): React.ReactElement {
               height={68}
             />
           ) : (
-            <p className="pb-0.5 text-[11px] text-muted">
+            <p className="pb-0.5 text-[11.5px] text-muted">
               No transfer activity yet — the graph appears when a download starts.
             </p>
           )}
@@ -612,11 +610,11 @@ export function App(): React.ReactElement {
             settings ? (
               <section className="mx-auto max-w-[900px] px-5 py-6 sm:px-8">
                 <header className="mb-5 border-b border-line pb-4">
-                  <p className="text-[10.5px] font-semibold uppercase tracking-wider text-muted">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
                     Connect Moth
                   </p>
                   <h1 className="mt-1 text-lg font-semibold text-ink">Browser Integration</h1>
-                  <p className="mt-1 max-w-2xl text-[12px] leading-relaxed text-muted">
+                  <p className="mt-1 max-w-2xl text-[12.5px] leading-relaxed text-muted">
                     Send links from your browser to Moth, configure the companion extension, and
                     manage browser download-folder monitoring.
                   </p>
@@ -630,21 +628,41 @@ export function App(): React.ReactElement {
               <EmptyState title="Loading browser integration" body="Reading your Moth settings." />
             )
           ) : libraryView === 'queue' && !loading && downloads.length > 0 ? (
-            <nav aria-label="Filter downloads" className="sticky top-0 z-10 flex flex-nowrap gap-1.5 overflow-x-auto border-b border-line bg-[color:var(--surface)] px-4 py-2.5 sm:px-6">
-              {(['all', 'active', 'waiting', 'completed', 'failed'] as const).map((filter) => {
-                const labels = { all: 'All', active: 'Active', waiting: 'Waiting', completed: 'Completed', failed: 'Failed' }
-                return (
-                  <button
-                    key={filter}
-                    type="button"
-                    aria-pressed={downloadFilter === filter}
-                    onClick={() => setDownloadFilter(filter)}
-                    className={`rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors ${downloadFilter === filter ? 'bg-[color:var(--surface-3)] text-ink' : 'text-muted hover:bg-[color:var(--surface-2)] hover:text-ink-2'}`}
-                  >
-                    {labels[filter]} <span className="ml-1 font-mono tabular-nums text-muted">{filterCounts[filter]}</span>
-                  </button>
-                )
-              })}
+            <nav aria-label="Filter downloads" className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-[color:var(--surface)] px-4 py-2.5 sm:px-6">
+              <div className="flex min-w-0 flex-1 flex-nowrap gap-1.5 overflow-x-auto">
+                {(['all', 'active', 'waiting', 'completed', 'failed'] as const).map((filter) => {
+                  const labels = { all: 'All', active: 'Active', waiting: 'Waiting', completed: 'Completed', failed: 'Failed' }
+                  return (
+                    <button
+                      key={filter}
+                      type="button"
+                      aria-pressed={downloadFilter === filter}
+                      onClick={() => setDownloadFilter(filter)}
+                      className={`shrink-0 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors ${downloadFilter === filter ? 'bg-[color:var(--surface-3)] text-ink' : 'text-muted hover:bg-[color:var(--surface-2)] hover:text-ink-2'}`}
+                    >
+                      {labels[filter]} <span className="ml-1 font-mono tabular-nums text-muted">{filterCounts[filter]}</span>
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5 border-l border-line pl-2">
+                <QueueAction label="Pause all downloads" onClick={onPauseAll}>
+                  <IconPause size={13} />
+                </QueueAction>
+                <QueueAction label="Resume all downloads" onClick={onResumeAll}>
+                  <IconPlay size={13} />
+                </QueueAction>
+                <QueueAction label="Re-check partial files on disk" onClick={onRescan}>
+                  <IconRefresh size={13} />
+                </QueueAction>
+                <QueueAction
+                  label="Clear completed downloads"
+                  onClick={onClearCompleted}
+                  disabled={downloads.every((download) => download.status !== 'completed')}
+                >
+                  <IconTrash size={13} />
+                </QueueAction>
+              </div>
             </nav>
           ) : null}
           {libraryView === 'browser' ? null : libraryView === 'huggingface' ? (
@@ -718,6 +736,7 @@ export function App(): React.ReactElement {
             )
           ) : visibleDownloads.length === 0 ? (
             <EmptyState
+              hero={downloads.length === 0 && !search.trim() && downloadFilter === 'all'}
               title={
                 search.trim().length > 0
                   ? `Nothing matches "${search.trim()}"`
@@ -729,7 +748,7 @@ export function App(): React.ReactElement {
                 search.trim().length > 0
                   ? 'Clear the search to see every download.'
                   : downloadFilter === 'all'
-                    ? 'Add a link to start your first download.'
+                    ? 'Paste a link, drop a file, or add a magnet or torrent. Interrupted downloads resume safely after a crash.'
                     : 'Choose another filter or add a download.'
               }
               action={downloadFilter !== 'all' || search.trim() ? (
@@ -756,10 +775,10 @@ export function App(): React.ReactElement {
           ) : (
             <div className="mx-auto max-w-[1120px]">
               <div className="flex items-center justify-between border-b border-line px-4 py-3 sm:px-6">
-                <h1 className="text-[13px] font-semibold text-ink">
+                <h1 className="text-[14px] font-semibold text-ink">
                   {downloadFilter === 'all' ? 'All downloads' : `${downloadFilter[0]?.toUpperCase()}${downloadFilter.slice(1)} downloads`}
                 </h1>
-                <span className="font-mono text-[11.5px] tabular-nums text-muted">
+                <span className="font-mono text-[12px] tabular-nums text-muted">
                   {search.trim() || downloadFilter !== 'all' ? `${visibleDownloads.length} shown` : downloads.length}
                 </span>
               </div>
@@ -922,17 +941,51 @@ export function App(): React.ReactElement {
 function EmptyState({
   title,
   body,
-  action
+  action,
+  hero = false
 }: {
   title: string
   body: string
   action?: React.ReactNode
+  /** First-run variant: brand mark, larger copy. */
+  hero?: boolean
 }): React.ReactElement {
   return (
-    <div className="flex h-full min-h-[280px] flex-col items-center justify-center gap-2 px-6 text-center">
-      <p className="text-[13px] font-semibold text-ink">{title}</p>
-      <p className="max-w-sm text-[11.5px] leading-relaxed text-muted">{body}</p>
-      {action ? <div className="mt-1.5">{action}</div> : null}
+    <div
+      className={`flex h-full min-h-[280px] flex-col items-center justify-center text-center ${hero ? 'gap-3 px-8' : 'gap-2 px-6'}`}
+    >
+      {hero ? <LogoThumb size={48} /> : null}
+      <p className={`font-semibold text-ink ${hero ? 'text-[15px]' : 'text-[14px]'}`}>{title}</p>
+      <p className={`max-w-sm leading-relaxed text-muted ${hero ? 'max-w-md text-[12.5px]' : 'text-[12px]'}`}>
+        {body}
+      </p>
+      {action ? <div className={hero ? 'mt-2' : 'mt-1.5'}>{action}</div> : null}
     </div>
+  )
+}
+
+/** Compact queue-level action, kept beside the filters instead of the sidebar. */
+function QueueAction({
+  children,
+  label,
+  onClick,
+  disabled = false
+}: {
+  children: React.ReactNode
+  label: string
+  onClick: () => void
+  disabled?: boolean
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      className="grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink disabled:pointer-events-none disabled:opacity-35"
+    >
+      {children}
+    </button>
   )
 }

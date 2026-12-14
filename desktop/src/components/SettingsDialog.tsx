@@ -55,6 +55,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
   const [limitText, setLimitText] = useState(
     settings.globalSpeedLimit === null ? '' : String(Math.round(settings.globalSpeedLimit / 1024 / 1024))
   )
+  const [tab, setTab] = useState<'general' | 'downloads' | 'advanced'>('general')
 
   const set = <K extends keyof AppSettings>(key: K, value: AppSettings[K]): void =>
     setDraft((current) => ({ ...current, [key]: value }))
@@ -361,6 +362,35 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
         </>
       }
     >
+      <nav
+        role="tablist"
+        aria-label="Settings sections"
+        className="mb-4 flex gap-1 border-b border-line pb-2"
+      >
+        {([
+          ['general', 'General'],
+          ['downloads', 'Downloads'],
+          ['advanced', 'Advanced']
+        ] as const).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => setTab(id)}
+            className={`rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors ${
+              tab === id
+                ? 'bg-[color:var(--surface-3)] text-ink'
+                : 'text-muted hover:bg-[color:var(--surface-2)] hover:text-ink-2'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {tab === 'general' ? (
+        <>
       <Section title="Appearance">
         <Field label="Color theme" hint="Choose a calm palette with a subtle background glow.">
           <select
@@ -411,10 +441,10 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
         />
         {draft.autoCategorize ? (
           <details className="mb-3 rounded-lg border border-line bg-[color:var(--surface)] px-3 py-2">
-            <summary className="cursor-pointer text-[11px] font-medium text-ink-2">
+            <summary className="cursor-pointer text-[11.5px] font-medium text-ink-2">
               Choose folders for each file type
             </summary>
-            <p className="mt-2 text-[10.5px] text-muted">
+            <p className="mt-2 text-[11px] text-muted">
               Type a folder name to create it inside your download folder, or browse to choose an existing folder anywhere.
             </p>
             <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -438,7 +468,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
                     <button
                       type="button"
                       onClick={() => void chooseCategoryDirectory(category)}
-                      className="shrink-0 rounded-lg border border-line px-2 text-[11px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)]"
+                      className="shrink-0 rounded-lg border border-line px-2 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)]"
                     >
                       Browse
                     </button>
@@ -449,9 +479,13 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
           </details>
         ) : null}
       </Section>
+        </>
+      ) : null}
 
+      {tab === 'downloads' ? (
+        <>
       <Section title="Torrent engine (experimental)">
-        <p className="text-[10.5px] text-muted">
+        <p className="text-[11px] text-muted">
           {window.moth.platform === 'win32'
             ? 'The Windows x64 app bundles Transmission and starts it with an authenticated loopback-only RPC endpoint. No separate install or path setting is needed.'
             : 'The bundled Transmission runtime is currently available in the Windows x64 app only.'}{' '}
@@ -503,11 +537,11 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
         />
       </Section>
 
-      <details className="mb-4 rounded-xl border border-line bg-[color:var(--surface)] p-3">
-        <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-muted">
-          Advanced transfer settings
-        </summary>
-        <div className="mt-3">
+        </>
+      ) : null}
+
+      {tab === 'advanced' ? (
+        <>
       <Section title="Transfer tuning">
         <div className="grid grid-cols-2 gap-3">
           <Field label="Speed limit" hint="Limit the total download speed. Leave empty for no limit.">
@@ -579,7 +613,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
             </select>
           </Field>
         </div>
-        <div className="mt-2 rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11px] leading-relaxed text-muted">
+        <div className="mt-2 rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11.5px] leading-relaxed text-muted">
           <p className="font-semibold text-ink-2">Tuning suggestion</p>
           <p className="mt-0.5">
             Your defaults allow up to {draft.maxConcurrentDownloads * draft.defaultConnections} connections across active downloads.
@@ -594,7 +628,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
       </Section>
 
       <Section title="Troubleshooting">
-        <p className="mb-2 text-[11px] leading-relaxed text-muted">
+        <p className="mb-2 text-[11.5px] leading-relaxed text-muted">
           Check local disk space, queue state, and the loopback integration. Rescan uses Moth's recovery engine to reconcile download records with files; it does not change Windows settings. Pause active downloads first. The report redacts URL query values and credentials, but may include local error paths; review it before sharing.
         </p>
         <div className="flex flex-wrap gap-2">
@@ -632,7 +666,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
         </div>
         {reportPreview ? (
           <div className="mt-3 rounded-lg border border-line bg-[color:var(--surface-2)] p-3">
-            <p className="text-[11px] leading-relaxed text-muted">
+            <p className="text-[11.5px] leading-relaxed text-muted">
               Review this exact report before saving. It contains app/runtime versions, selected performance
               settings, and download totals grouped by status and error category. It excludes download names,
               URLs, local paths, credentials, and logs. Moth does not upload it; saving creates a local file
@@ -644,7 +678,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
               value={reportPreview.preview}
               className="mt-2 h-56 w-full resize-y rounded-lg border border-line bg-[color:var(--surface-1)] p-2 font-mono text-[10px] leading-relaxed text-ink-2"
             />
-            <label className="mt-2 flex items-start gap-2 text-[11px] leading-relaxed text-ink-2">
+            <label className="mt-2 flex items-start gap-2 text-[11.5px] leading-relaxed text-ink-2">
               <input
                 type="checkbox"
                 checked={reportReviewed}
@@ -674,24 +708,24 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
           </div>
         ) : null}
         {reportMessage ? (
-          <p role="status" className="mt-2 break-all text-[10.5px] leading-relaxed text-[color:var(--color-info)]">
+          <p role="status" className="mt-2 break-all text-[11px] leading-relaxed text-[color:var(--color-info)]">
             {reportMessage}
           </p>
         ) : null}
         {repairMessage ? (
-          <p role="status" className="mt-2 text-[10.5px] leading-relaxed text-[color:var(--color-info)]">
+          <p role="status" className="mt-2 text-[11px] leading-relaxed text-[color:var(--color-info)]">
             {repairMessage}
           </p>
         ) : null}
         {rescanDetails ? (
           <div className="mt-2 max-h-40 overflow-y-auto rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5">
-            <p className="mb-1.5 text-[11px] font-semibold text-ink">Rescan details</p>
+            <p className="mb-1.5 text-[11.5px] font-semibold text-ink">Rescan details</p>
             {rescanDetails.length === 0 ? (
-              <p className="text-[10.5px] text-muted">No unfinished downloads needed scanning.</p>
+              <p className="text-[11px] text-muted">No unfinished downloads needed scanning.</p>
             ) : (
               <ul className="space-y-1.5">
                 {rescanDetails.slice(0, 50).map((detail) => (
-                  <li key={detail.id} className="text-[10.5px] leading-relaxed">
+                  <li key={detail.id} className="text-[11px] leading-relaxed">
                     <strong className="font-semibold text-ink-2">
                       {detail.action === 'resumable'
                         ? 'Ready to resume'
@@ -712,7 +746,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
                   </li>
                 ))}
                 {rescanDetails.length > 50 ? (
-                  <li className="text-[10.5px] text-muted">
+                  <li className="text-[11px] text-muted">
                     Showing 50 of {rescanDetails.length} scanned downloads.
                   </li>
                 ) : null}
@@ -723,12 +757,12 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
         {diagnostics ? (
           <div className="mt-2 rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-ink">Health report</span>
+              <span className="text-[11.5px] font-semibold text-ink">Health report</span>
               <span className="text-[10px] text-muted">{diagnosedAt}</span>
             </div>
             <ul className="space-y-1.5">
               {diagnostics.map((finding) => (
-                <li key={finding.title} className="flex gap-2 text-[10.5px] leading-relaxed">
+                <li key={finding.title} className="flex gap-2 text-[11px] leading-relaxed">
                   <span
                     className={[
                       'mt-1 size-1.5 shrink-0 rounded-full',
@@ -748,7 +782,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
                         type="button"
                         disabled={repairing}
                         onClick={() => void runSuggestedRepair(finding.action!)}
-                        className="ml-2 rounded border border-line px-1.5 py-0.5 font-medium text-[color:var(--color-brand-600)] hover:bg-[color:var(--surface-3)] disabled:opacity-50"
+                        className="ml-2 rounded border border-line px-1.5 py-0.5 font-medium text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)] hover:bg-[color:var(--surface-3)] disabled:opacity-50"
                       >
                         {finding.action === 'choose-folder'
                           ? 'Choose folder'
@@ -761,7 +795,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
                       <button
                         type="button"
                         onClick={onOpenBrowserIntegration}
-                        className="ml-2 rounded border border-line px-1.5 py-0.5 font-medium text-[color:var(--color-brand-600)] hover:bg-[color:var(--surface-3)]"
+                        className="ml-2 rounded border border-line px-1.5 py-0.5 font-medium text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)] hover:bg-[color:var(--surface-3)]"
                       >
                         Open Browser Integration
                       </button>
@@ -773,8 +807,8 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
           </div>
         ) : null}
       </Section>
-        </div>
-      </details>
+        </>
+      ) : null}
 
     </Modal>
   )
@@ -783,7 +817,7 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
 function Section({ title, children }: { title: string; children: React.ReactNode }): React.ReactElement {
   return (
     <section className="mb-4 last:mb-0">
-      <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-muted">{title}</h3>
+      <h3 className="mb-2 text-[11.5px] font-semibold uppercase tracking-wide text-muted">{title}</h3>
       {children}
     </section>
   )
@@ -801,7 +835,7 @@ function TinyButton({ children, onClick }: { children: React.ReactNode; onClick:
     <button
       type="button"
       onClick={onClick}
-      className="rounded-md border border-line px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)]"
+      className="rounded-md border border-line px-2 py-1 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)]"
     >
       {children}
     </button>
@@ -909,7 +943,7 @@ export function BrowserIntegrationPanel({
 
       {info ? (
         <>
-          <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11px]">
+          <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11.5px]">
             <div className="flex items-center justify-between">
               <span className="text-muted">Status</span>
               <span
@@ -927,7 +961,7 @@ export function BrowserIntegrationPanel({
               <button
                 type="button"
                 onClick={() => void copy('Port', String(info.port))}
-                className="font-mono text-ink-2 hover:text-[color:var(--color-brand-600)]"
+                className="font-mono text-ink-2 hover:text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)]"
               >
                 {copied === 'Port' ? 'copied' : info.port}
               </button>
@@ -939,7 +973,7 @@ export function BrowserIntegrationPanel({
                 <button
                   type="button"
                   onClick={() => void copy('Token', info.token)}
-                  className="font-mono text-[10px] text-[color:var(--color-brand-600)] hover:underline"
+                  className="font-mono text-[10px] text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)] hover:underline"
                 >
                   {copied === 'Token' ? 'copied' : 'copy'}
                 </button>
@@ -974,7 +1008,7 @@ export function BrowserIntegrationPanel({
             onInstall={() => void installExtension()}
           />
 
-          <details className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11px]">
+          <details className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11.5px]">
             <summary className="cursor-pointer font-medium text-ink-2">
               Manual setup and troubleshooting
             </summary>
@@ -1019,7 +1053,7 @@ export function BrowserIntegrationPanel({
           </details>
         </>
       ) : (
-        <p className="text-[11px] text-muted">Loading integration status…</p>
+        <p className="text-[11.5px] text-muted">Loading integration status…</p>
       )}
 
       <ColdStartPanel />
@@ -1050,13 +1084,13 @@ export function BrowserIntegrationPanel({
         }}
       />
       {watchMessage ? (
-        <p role="status" className="text-[11px] text-ink-2">{watchMessage}</p>
+        <p role="status" className="text-[11.5px] text-ink-2">{watchMessage}</p>
       ) : watchEnabled && info && !info.watchedFolders.includes(downloadDirectory) ? (
-        <p role="status" className="text-[11px] text-[color:var(--color-warn)]">
+        <p role="status" className="text-[11.5px] text-[color:var(--color-warn)]">
           Folder watching is enabled in settings, but Moth is not watching {downloadDirectory}.
         </p>
       ) : null}
-      {watchBusy ? <p role="status" className="text-[11px] text-muted">Updating folder watch…</p> : null}
+      {watchBusy ? <p role="status" className="text-[11.5px] text-muted">Updating folder watch…</p> : null}
     </div>
   )
 }
@@ -1112,7 +1146,7 @@ function ColdStartPanel(): React.ReactElement {
 
   if (status === 'unavailable') {
     return (
-      <p className="text-[11px] text-muted">
+      <p className="text-[11.5px] text-muted">
         Cold-start from the browser (<code className="font-mono">moth://</code> links) is registered
         on Windows. On this system the browser integration needs Moth running.
       </p>
@@ -1120,14 +1154,14 @@ function ColdStartPanel(): React.ReactElement {
   }
 
   return (
-    <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11px]">
+    <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11.5px]">
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-ink-2">Cold-start from browser</span>
         <button
           type="button"
           onClick={() => void reregister()}
           disabled={working || status === 'loading'}
-          className="rounded-md bg-brand-600 px-2.5 py-1 text-[11px] font-semibold text-on-brand transition-colors hover:bg-brand-700 disabled:opacity-50"
+          className="rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-semibold text-on-brand transition-colors hover:bg-brand-700 disabled:opacity-50"
         >
           {working ? 'Registering…' : 'Re-register'}
         </button>
@@ -1171,32 +1205,32 @@ function ExtensionAutoInstall({
 }): React.ReactElement {
   if (window.moth.platform !== 'win32') {
     return (
-      <p className="text-[11px] text-muted">
+      <p className="text-[11.5px] text-muted">
         Automatic registration is available on Windows. On this system, load the extension folder
         manually as described below, then open its popup while Moth is running to pair automatically.
       </p>
     )
   }
   if (!status) {
-    return <p className="text-[11px] text-muted">Checking extension install status…</p>
+    return <p className="text-[11.5px] text-muted">Checking extension install status…</p>
   }
   if (!status.packaged) {
     return (
-      <p className="text-[11px] text-muted">
+      <p className="text-[11.5px] text-muted">
         The packed extension did not ship with this build, so automatic install is unavailable.
         Use the manual steps below.
       </p>
     )
   }
   return (
-    <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11px]">
+    <div className="rounded-lg border border-line bg-[color:var(--surface-2)] p-2.5 text-[11.5px]">
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-ink-2">Extension auto-install</span>
         <button
           type="button"
           onClick={onInstall}
           disabled={installing}
-          className="rounded-md bg-brand-600 px-2.5 py-1 text-[11px] font-semibold text-on-brand transition-colors hover:bg-brand-700 disabled:opacity-50"
+          className="rounded-md bg-brand-600 px-2.5 py-1 text-[11.5px] font-semibold text-on-brand transition-colors hover:bg-brand-700 disabled:opacity-50"
         >
           {installing ? 'Registering…' : 'Register extension now'}
         </button>
@@ -1264,7 +1298,7 @@ function Toggle({
       </button>
       <span className="min-w-0">
         <span className="block text-xs font-medium text-ink-2">{label}</span>
-        {hint ? <span className="block text-[11px] text-muted">{hint}</span> : null}
+        {hint ? <span className="block text-[11.5px] text-muted">{hint}</span> : null}
       </span>
     </label>
   )

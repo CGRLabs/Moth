@@ -158,7 +158,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
       data-status={d.status}
       onContextMenu={contextMenu.onContextMenu}
       className={[
-        'group relative border-b border-line px-4 py-2.5 transition-colors',
+        'group relative border-b border-line px-4 py-3 transition-colors',
         live ? 'bg-[color:var(--surface-2)]' : 'hover:bg-[color:var(--surface-3)]/50',
         expanded ? 'bg-[color:var(--surface-2)]' : ''
       ].join(' ')}
@@ -205,7 +205,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span
-              className="selectable truncate text-[13.5px] font-medium text-ink"
+              className="selectable truncate text-[14px] font-medium text-ink"
               title={d.filename}
             >
               {d.filename}
@@ -276,7 +276,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
             ) : null}
           </div>
 
-          <div className="mt-1 flex min-w-0 items-center gap-2 text-[11.5px] text-muted">
+          <div className="mt-1 flex min-w-0 items-center gap-2 text-[12px] text-muted">
             <StatusPill status={d.status} live={live} />
             <TransferBadge url={d.url} />
             {/* Transfer progress stands in for the raw URL, which is long and
@@ -325,7 +325,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
         <div className="hidden w-32 shrink-0 text-right sm:block">
           {live ? (
             <>
-              <div className="font-mono text-[13px] font-semibold tabular-nums text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)]">
+              <div className="font-mono text-[13.5px] font-semibold tabular-nums text-[color:var(--color-brand-600)] dark:text-[color:var(--color-brand-300)]">
                 {formatRate(d.speed)}
               </div>
               <div
@@ -345,10 +345,10 @@ function DownloadRowComponent(props: Props): React.ReactElement {
             </>
           ) : (
             <>
-              <div className="font-mono text-[13px] font-semibold tabular-nums text-ink-2">
+              <div className="font-mono text-[13.5px] font-semibold tabular-nums text-ink-2">
                 {percentText}%
               </div>
-              <div className="font-mono text-[11px] tabular-nums text-muted">
+              <div className="font-mono text-[11.5px] tabular-nums text-muted">
                 {finished ? formatBytes(d.fileSize) : STATUS_LABELS[d.status] ?? d.status}
               </div>
             </>
@@ -361,7 +361,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
             <button
               type="button"
               onClick={() => setDetailsOpen(true)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink"
+              className="inline-flex h-9 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink"
               aria-label={`Open download details for ${d.filename}`}
               title="Open download details"
             >
