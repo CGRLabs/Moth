@@ -1,13 +1,14 @@
 /**
  * Moth logo in the header.
  *
- * The new Moth artwork from `resources/icon.png`, bundled by the build. Falls
- * back to the download-arrow mark when the asset cannot load, so the header
- * never shows a broken image.
+ * The same moth artwork as the bundled app icon (`src-tauri/icons`), pre-scaled
+ * to 256px with a transparent background so it sits on the sidebar surface.
+ * Falls back to the download-arrow mark when the asset cannot load, so the
+ * header never shows a broken image.
  */
 
 import { useState } from 'react'
-// A generated copy of `resources/icon.png`; refresh after `npm run icons`.
+// Transparent 256px copy of the artwork in `src-tauri/icons/icon.png`.
 import logoUrl from '../assets/moth-logo.png'
 
 export function LogoThumb({ size = 26 }: { size?: number }): React.ReactElement {

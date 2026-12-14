@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="desktop/src-tauri/icons/128x128.png" width="88" alt="Moth app icon">
+</p>
+
 # Moth
 
 Moth Download Manager is a fast, crash-safe desktop download manager for Windows: a native Rust
