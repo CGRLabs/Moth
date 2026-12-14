@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use moth_core::backoff::{compute_backoff_delay, BackoffOptions};
 use moth_core::if_range::select_if_range_validator;
 use moth_core::planner::{PlanOptions, choose_chunk_size, plan_chunks};
 use moth_core::rate_limiter::CompositeRateLimiter;
@@ -2541,33 +2542,106 @@ impl DownloadEngine {
     }
 
     /// Persists the terminal state of a task that returned without one.
+    ///
+    /// A retryable failure is re-queued automatically with backoff until the
+    /// download's retry budget is spent; the user can still retry, pause or
+    /// cancel while the retry is pending.
     fn record_task_error(&self, id: &str, error: &EngineError) {
         let current = match self.require_download(id) {
-            Ok(download) => download.status,
+            Ok(download) => download,
             Err(_) => return,
         };
-        if current == DownloadStatus::Completed || current == DownloadStatus::Canceled {
+        if current.status == DownloadStatus::Completed || current.status == DownloadStatus::Canceled {
             return;
         }
-        let patch = if moth_core::is_canceled(error) {
-            DownloadPatch::new().status(DownloadStatus::Paused)
+        let canceled = moth_core::is_canceled(error);
+        let retry_attempt = if !canceled
+            && error.retryable
+            && current.retry_count < current.max_retries
+            && !self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            Some(current.retry_count + 1)
         } else {
-            DownloadPatch::new()
-                .status(DownloadStatus::Failed)
-                .error(Some(error.code), Some(&error.message))
+            None
         };
+        let status = if canceled {
+            DownloadStatus::Paused
+        } else {
+            DownloadStatus::Failed
+        };
+        let mut patch = DownloadPatch::new().status(status);
+        if !canceled {
+            patch = patch.error(Some(error.code), Some(&error.message));
+        }
+        if let Some(attempt) = retry_attempt {
+            patch = patch.retry_count(attempt);
+        }
         if let Err(patch_error) = self.patch(id, &patch) {
             warn!(id, error = %patch_error, "Could not record task outcome");
         }
         let _ = self.inner.events.send(EngineEvent::Status {
             id: id.to_string(),
-            status: if moth_core::is_canceled(error) {
-                DownloadStatus::Paused
-            } else {
-                DownloadStatus::Failed
-            },
+            status,
+        });
+        if let Some(attempt) = retry_attempt {
+            self.schedule_auto_retry(id, attempt);
+        }
+    }
+
+    /// Re-queues a failed download after a backoff delay. The retry is
+    /// abandoned if the user retried, paused, canceled or removed it first.
+    fn schedule_auto_retry(&self, id: &str, attempt: u32) {
+        let engine = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(auto_retry_delay(attempt))).await;
+            if engine.inner.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let still_pending = engine
+                .require_download(&id)
+                .map(|download| {
+                    download.status == DownloadStatus::Failed
+                        && download.retry_count == attempt
+                })
+                .unwrap_or(false);
+            if !still_pending {
+                return;
+            }
+            if let Err(error) = engine.patch(
+                &id,
+                &DownloadPatch::new()
+                    .status(DownloadStatus::Queued)
+                    .error(None, None),
+            ) {
+                warn!(id, error = %error, "Could not re-queue an automatic retry");
+                return;
+            }
+            if let Err(error) = engine.enqueue(&id) {
+                warn!(id, error = %error, "Could not enqueue an automatic retry");
+                return;
+            }
+            let _ = engine.inner.events.send(EngineEvent::Status {
+                id: id.clone(),
+                status: DownloadStatus::Queued,
+            });
+            engine.pump();
         });
     }
+}
+
+/// Backoff before an automatic retry of a failed download, in milliseconds.
+fn auto_retry_delay(attempt: u32) -> u64 {
+    compute_backoff_delay(
+        attempt,
+        &BackoffOptions {
+            base_delay_ms: 2_000,
+            max_delay_ms: 60_000,
+            factor: 2.0,
+            jitter_ratio: 0.5,
+            ..BackoffOptions::default()
+        },
+    )
 }
 
 fn snapshot_for(download: &Download) -> DownloadSnapshot {

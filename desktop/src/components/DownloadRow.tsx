@@ -474,6 +474,14 @@ function DownloadRowComponent(props: Props): React.ReactElement {
         </p>
       ) : null}
 
+      {/* The engine re-queues retryable failures on its own; say so instead of
+          leaving the row looking like it waits for a click. */}
+      {failed && d.maxRetries > 0 && d.retryCount < d.maxRetries ? (
+        <p className="mt-1 ml-1 text-[11px] text-[color:var(--color-info)]">
+          Automatic retry {d.retryCount} of {d.maxRetries} scheduled…
+        </p>
+      ) : null}
+
       {/* Expanded details. The chunk map lives here, where it can be labelled. */}
       {expanded ? (
         <div className="animate-slide-down panel mt-2.5 ml-1 p-3">

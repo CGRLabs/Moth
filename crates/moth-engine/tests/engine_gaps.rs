@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -69,6 +70,13 @@ fn settings(dir: &Path) -> TransferSettings {
 fn make_engine(dir: &Path, db: Database) -> DownloadEngine {
     DownloadEngine::new(db, settings(dir), HttpClient::new().expect("http client"))
         .expect("engine")
+}
+
+fn settings_with_retries(dir: &Path, max_retries: u32) -> TransferSettings {
+    TransferSettings {
+        max_retries,
+        ..settings(dir)
+    }
 }
 
 fn payload(length: usize) -> Vec<u8> {
@@ -778,4 +786,111 @@ async fn preview_classifies_and_probes() {
     server.abort();
     html_server.abort();
     octet_server.abort();
+}
+
+// --- automatic retry -------------------------------------------------------
+
+struct FlakyState {
+    bytes: Vec<u8>,
+    serve: Arc<AtomicBool>,
+}
+
+/// Serves `bytes` like `serve_file`, but every transfer range request fails
+/// with a 500 until `serve` is flipped. Probe requests (HEAD and `bytes=0-0`)
+/// always succeed so the failure happens mid-transfer.
+async fn serve_flaky(bytes: Vec<u8>) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let serve = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(FlakyState {
+        bytes,
+        serve: serve.clone(),
+    });
+    let app = Router::new().fallback(handle_flaky).with_state(state);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    (format!("http://{address}"), serve, server)
+}
+
+async fn handle_flaky(State(state): State<Arc<FlakyState>>, headers: HeaderMap) -> Response {
+    let requested = headers
+        .get(RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let is_probe = requested.as_deref() == Some("bytes=0-0");
+    if requested.is_some() && !is_probe && !state.serve.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    let length = state.bytes.len();
+    let range = requested
+        .as_deref()
+        .and_then(|value| value.strip_prefix("bytes="))
+        .and_then(|value| value.split_once('-'))
+        .map(|(start, end)| {
+            (
+                start.parse::<usize>().unwrap_or(0),
+                end.parse::<usize>()
+                    .unwrap_or(length.saturating_sub(1)),
+            )
+        });
+    match range {
+        Some((start, end)) if start < length => {
+            let end = end.min(length.saturating_sub(1));
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{length}"),
+                )],
+                state.bytes[start..=end].to_vec(),
+            )
+                .into_response()
+        }
+        Some(_) => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+        None => (StatusCode::OK, state.bytes.clone()).into_response(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retryable_failures_are_retried_automatically() {
+    let dir = TempDir::new("auto-retry");
+    let engine = DownloadEngine::new(
+        test_db(&dir.0),
+        settings_with_retries(&dir.0, 1),
+        HttpClient::new().expect("http client"),
+    )
+    .expect("engine");
+    let bytes = payload(4096);
+    let (base, serve, server) = serve_flaky(bytes.clone()).await;
+
+    let download = engine
+        .add(AddDownloadRequest {
+            url: format!("{base}/file.bin"),
+            filename: Some("auto-retry.bin".into()),
+            ..AddDownloadRequest::default()
+        })
+        .expect("add");
+
+    // The transfer fails while the server is broken, and the engine schedules
+    // the first automatic retry without any user action.
+    let failed = wait_for_snapshot(&engine, &download.id, Duration::from_secs(20), |snapshot| {
+        snapshot.download.status == DownloadStatus::Failed && snapshot.download.retry_count == 1
+    })
+    .await;
+    assert!(failed.download.error_message.is_some());
+
+    // Let the pending retry succeed.
+    serve.store(true, Ordering::SeqCst);
+    let completed = wait_for_snapshot(&engine, &download.id, Duration::from_secs(20), |snapshot| {
+        snapshot.download.status == DownloadStatus::Completed
+    })
+    .await;
+    assert_eq!(completed.download.downloaded_bytes, bytes.len() as u64);
+
+    engine.shutdown().await;
+    server.abort();
 }
