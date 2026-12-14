@@ -59,6 +59,26 @@
   --ambient-glow: rgb(91 110 225 / 13%);
 }
 
+/* True near-black: the same sage system with the lights almost off. */
+:root[data-theme='midnight'] {
+  --surface: #0d1117;
+  --surface-2: #121722;
+  --surface-3: #1b2130;
+  --line: rgb(213 222 245 / 8%);
+  --line-strong: rgb(213 222 245 / 15%);
+  --ink: #d6dad7;
+  --ink-2: #b3bab6;
+  --muted: #98a09b;
+  --on-brand: #f5f7f5;
+  --brand-base: #71997e;
+  --shadow: 0 1px 2px rgb(0 0 0 / 35%), 0 10px 32px rgb(0 0 0 / 40%);
+  --graph-grid: rgb(213 222 245 / 6%);
+  --graph-fill-a: rgb(113 153 126 / 26%);
+  --graph-fill-b: rgb(113 153 126 / 1%);
+  --chunk-idle: rgb(213 222 245 / 8%);
+  --ambient-glow: rgb(113 153 126 / 7%);
+}
+
 :root[data-theme='amber'] {
   --surface: #29261f;
   --surface-2: #302c23;

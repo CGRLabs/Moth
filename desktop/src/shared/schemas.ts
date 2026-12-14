@@ -84,7 +84,7 @@ export const mediaNamingTemplateSchema = z
     'Naming templates support only {title}, {id}, {host}, and {ext}'
   )
 
-export const themeSchema = z.enum(['graphite', 'amber', 'light', 'system'])
+export const themeSchema = z.enum(['graphite', 'midnight', 'amber', 'light', 'system'])
 
 /** A custom accent from the native color input: always `#rrggbb`. */
 export const accentColorSchema = z

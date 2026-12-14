@@ -17,9 +17,13 @@ before trusting it.
 |:---:|:---:|
 | ![Queue](docs/screenshots/queue.png) | ![First run](docs/screenshots/empty-state.png) |
 
-| Settings | Moth Amber | Fieldnotes |
-|:---:|:---:|:---:|
-| ![Settings](docs/screenshots/settings.png) | ![Moth Amber](docs/screenshots/theme-amber.png) | ![Fieldnotes](docs/screenshots/theme-fieldnotes.png) |
+| Settings | Midnight |
+|:---:|:---:|
+| ![Settings](docs/screenshots/settings.png) | ![Midnight](docs/screenshots/theme-midnight.png) |
+
+| Moth Amber | Fieldnotes |
+|:---:|:---:|
+| ![Moth Amber](docs/screenshots/theme-amber.png) | ![Fieldnotes](docs/screenshots/theme-fieldnotes.png) |
 
 ## Layout
 

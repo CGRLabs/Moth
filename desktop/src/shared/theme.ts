@@ -2,7 +2,7 @@
  * Theme presets.
  *
  * Pure helpers (no DOM) so they are unit-testable in node. DOM application
- * lives in `App.tsx`'s theme effect: `dark` class for graphite/amber, plus
+ * lives in `App.tsx`'s theme effect: `dark` class for graphite/midnight/amber, plus
  * `theme-amber` for the amber preset; a custom accent sets `--brand-base`
  * inline with a `data-accent` attribute and every brand rung derives from it
  * in CSS via `color-mix` — zero JS color math.
@@ -20,6 +20,7 @@ export interface PresetMeta {
 
 export const THEME_PRESETS: readonly PresetMeta[] = [
   { id: 'graphite', label: 'Graphite', blurb: 'Neutral dark', swatch: '#5b6ee1' },
+  { id: 'midnight', label: 'Midnight', blurb: 'Near-black, low glow', swatch: '#71997e' },
   { id: 'amber', label: 'Moth Amber', blurb: 'Warm near-black', swatch: '#f5a623' },
   { id: 'light', label: 'Fieldnotes', blurb: 'Warm paper, forest green', swatch: '#28745b' },
   { id: 'system', label: 'System', blurb: 'Follows the OS', swatch: '#888888' }
@@ -42,13 +43,15 @@ export const ACCENT_SWATCHES: readonly string[] = [
  */
 export function normalizeTheme(value: unknown): ThemePreset {
   if (value === 'dark' || value === 'graphite') return 'graphite'
-  if (value === 'amber' || value === 'light' || value === 'system') return value
+  if (value === 'midnight' || value === 'amber' || value === 'light' || value === 'system') {
+    return value
+  }
   return 'system'
 }
 
 /** Whether the preset renders dark surfaces (for the `dark` class). */
 export function isDarkPreset(theme: ThemePreset, systemDark: boolean): boolean {
-  if (theme === 'graphite' || theme === 'amber') return true
+  if (theme === 'graphite' || theme === 'midnight' || theme === 'amber') return true
   if (theme === 'light') return false
   return systemDark
 }

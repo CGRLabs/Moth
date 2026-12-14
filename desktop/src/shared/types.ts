@@ -54,7 +54,7 @@ export type DownloadCategory =
  * Legacy stored appearance preference. The renderer now uses one fixed Moth
  * Midnight palette; these values remain readable for settings compatibility.
  */
-export type ThemePreset = 'graphite' | 'amber' | 'light' | 'system'
+export type ThemePreset = 'graphite' | 'midnight' | 'amber' | 'light' | 'system'
 
 /** Custom accent as `#rrggbb`, or `null` to use the preset's own accent. */
 export type AccentColor = string | null
