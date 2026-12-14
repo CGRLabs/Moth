@@ -100,6 +100,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notificationsEnabled: true,
   notifyOnDownloadComplete: true,
   theme: 'graphite',
+  layout: 'moth',
   accentColor: null,
   logLevel: 'info',
   confirmOnRemove: true,

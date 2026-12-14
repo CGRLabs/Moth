@@ -56,6 +56,9 @@ export type DownloadCategory =
  */
 export type ThemePreset = 'graphite' | 'midnight' | 'amber' | 'light' | 'system'
 
+/** Library presentation: Moth's card rows or a dense classic table. */
+export type LayoutPreset = 'moth' | 'classic'
+
 /** Custom accent as `#rrggbb`, or `null` to use the preset's own accent. */
 export type AccentColor = string | null
 
@@ -306,6 +309,8 @@ export interface AppSettings {
   /** Show a desktop notification when one or more downloads complete. */
   notifyOnDownloadComplete: boolean
   theme: ThemePreset
+  /** Library presentation. Moth's card rows stay the default. */
+  layout: LayoutPreset
   /** Custom accent override, `#rrggbb`. `null` means the preset default. */
   accentColor: AccentColor
   logLevel: LogLevel

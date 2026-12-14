@@ -85,6 +85,7 @@ export const mediaNamingTemplateSchema = z
   )
 
 export const themeSchema = z.enum(['graphite', 'midnight', 'amber', 'light', 'system'])
+export const layoutSchema = z.enum(['moth', 'classic'])
 
 /** A custom accent from the native color input: always `#rrggbb`. */
 export const accentColorSchema = z
@@ -383,6 +384,7 @@ export const settingsPatchSchema = z
     notificationsEnabled: z.boolean(),
     notifyOnDownloadComplete: z.boolean(),
     theme: themeSchema,
+    layout: layoutSchema,
     accentColor: accentColorSchema,
     logLevel: z.enum(['error', 'warn', 'info', 'debug', 'trace']),
     confirmOnRemove: z.boolean(),

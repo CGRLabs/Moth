@@ -354,6 +354,7 @@ fn default_settings(download_dir: &Path, helper_dir: &Path) -> Value {
         "notificationsEnabled": true,
         "notifyOnDownloadComplete": true,
         "theme": "graphite",
+        "layout": "moth",
         "accentColor": null,
         "logLevel": "info",
         "confirmOnRemove": true,

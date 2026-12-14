@@ -408,6 +408,19 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
             ))}
           </select>
         </Field>
+        <Field
+          label="Library layout"
+          hint="Moth keeps the card rows. Classic is a dense table inspired by traditional download managers."
+        >
+          <select
+            value={draft.layout}
+            onChange={(event) => set('layout', event.target.value as AppSettings['layout'])}
+            className={inputClass}
+          >
+            <option value="moth">Moth (cards)</option>
+            <option value="classic">Classic table</option>
+          </select>
+        </Field>
         <Toggle
           label="Developer mode"
           hint="Show technical transfer details in each download's expanded panel. This preference stays on this device."

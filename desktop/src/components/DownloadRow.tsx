@@ -87,11 +87,14 @@ interface Props {
   onSetQuota: (id: string, quotaBytes: number | null) => void
   onSaveMetadata: (id: string, patch: Record<string, string | number | null>) => Promise<void>
   onWriteTags: (id: string) => Promise<{ written: boolean; reason?: string }>
+  /** Dense table presentation for the Classic layout. */
+  classic?: boolean
 }
 
 /** The chunk bitmap, rendered as a continuous strip. */
 function DownloadRowComponent(props: Props): React.ReactElement {
   const { download: d } = props
+  const classic = props.classic ?? false
   const [expanded, setExpanded] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [refreshOpen, setRefreshOpen] = useState(false)
@@ -153,12 +156,197 @@ function DownloadRowComponent(props: Props): React.ReactElement {
     }
   }, [d.id, d.finalPath, hasWindowsExecutableIcon])
 
+  const leadingVisual = fileIconUrl ? (
+    <img
+      src={fileIconUrl}
+      alt=""
+      title="Downloaded file icon"
+      width={32}
+      height={32}
+      className="size-8 shrink-0 rounded-lg bg-[color:var(--surface-3)] p-0.5 object-contain"
+      onError={() => setFailedFileIcon(true)}
+    />
+  ) : d.metadata?.artworkUrl ? (
+    <ArtworkThumb
+      artworkUrl={d.metadata.artworkUrl}
+      category={d.category}
+      completed={finished}
+      failed={failed}
+    />
+  ) : (
+    <CategoryBadge category={d.category} completed={finished} failed={failed} />
+  )
+
+  const nameContent = (
+    <>
+      <span
+        className={`selectable truncate font-medium text-ink ${classic ? 'text-[12.5px]' : 'text-[14px]'}`}
+        title={d.filename}
+      >
+        {d.filename}
+      </span>
+      {d.expectedChecksum ? (
+        <span
+          title={`${d.expectedChecksum.algorithm.toUpperCase()} digest to verify against`}
+          className="shrink-0 text-[color:var(--color-ok)]"
+        >
+          <IconShield size={12} />
+        </span>
+      ) : null}
+      {d.speedLimit ? (
+        <span
+          title={`Limited to ${formatRate(d.speedLimit)}`}
+          className="shrink-0 text-[color:var(--color-info)]"
+        >
+          <IconGauge size={12} />
+        </span>
+      ) : null}
+    </>
+  )
+
+  const modalOverlays = (
+    <>
+      {refreshOpen ? (
+        <RefreshLinkDialog
+          download={d}
+          onClose={() => setRefreshOpen(false)}
+          onSubmit={props.onRefreshUrl}
+        />
+      ) : null}
+      {detailsOpen ? (
+        <DownloadDetailsDialog
+          key={d.id}
+          download={d}
+          activeConnections={props.activeConnections}
+          developerMode={props.developerMode}
+          onClose={() => setDetailsOpen(false)}
+          onVerifyDownload={props.onVerifyDownload}
+          onSetSpeedLimit={props.onSetSpeedLimit}
+          onSetUploadSpeedLimit={props.onSetUploadSpeedLimit}
+          onSetTorrentFiles={props.onSetTorrentFiles}
+        />
+      ) : null}
+      {optionDialog === 'limit' ? (
+        <DownloadLimitDialog
+          initialSpeedLimit={d.speedLimit}
+          onClose={() => setOptionDialog(null)}
+          onSave={(speedLimit) => {
+            props.onSetSpeedLimit(d.id, speedLimit)
+            setOptionDialog(null)
+          }}
+        />
+      ) : optionDialog === 'priority' ? (
+        <DownloadPriorityDialog
+          initialPriority={d.priority}
+          onClose={() => setOptionDialog(null)}
+          onSave={(priority) => {
+            props.onSetPriority(d.id, priority)
+            setOptionDialog(null)
+          }}
+        />
+      ) : optionDialog === 'quota' ? (
+        <DownloadQuotaDialog
+          initialQuotaBytes={d.quotaBytes}
+          onClose={() => setOptionDialog(null)}
+          onSave={(quotaBytes) => {
+            props.onSetQuota(d.id, quotaBytes)
+            setOptionDialog(null)
+          }}
+        />
+      ) : null}
+    </>
+  )
+
+  const actions = (
+    <>
+      {!finished ? (
+        classic ? (
+          <RowButton label={`Open download details for ${d.filename}`} compact onClick={() => setDetailsOpen(true)}>
+            <IconChart size={14} />
+          </RowButton>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setDetailsOpen(true)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink"
+            aria-label={`Open download details for ${d.filename}`}
+            title="Open download details"
+          >
+            <IconChart size={14} />
+            <span>Details</span>
+          </button>
+        )
+      ) : null}
+      {live ? (
+        <RowButton label="Pause" compact={classic} onClick={() => props.onPause(d.id)}>
+          <IconPause size={14} />
+        </RowButton>
+      ) : d.status === 'review' ? (
+        <>
+          <RowButton label="Configure" compact={classic} onClick={() => props.onConfigureReview(d.id)}>
+            <IconGauge size={14} />
+          </RowButton>
+          <RowButton label="Start" compact={classic} onClick={() => props.onStartReview(d.id)} accent>
+            <IconPlay size={13} />
+          </RowButton>
+        </>
+      ) : finished ? (
+        <RowButton label="Open file" compact={classic} onClick={() => props.onOpenFile(d.id)}>
+          <IconExternal size={14} />
+        </RowButton>
+      ) : d.status === 'canceled' ? null : failed ? (
+        <RowButton label="Retry" compact={classic} onClick={() => props.onRetry(d.id)} accent>
+          <IconRetry size={14} />
+        </RowButton>
+      ) : (
+        <RowButton label="Resume" compact={classic} onClick={() => props.onResume(d.id)} accent>
+          <IconPlay size={13} />
+        </RowButton>
+      )}
+
+      {(failed || d.status === 'paused') && !youtubeTransfer ? (
+        <RowButton label="Replace link" compact={classic} onClick={() => setRefreshOpen(true)}>
+          <IconLink size={14} />
+        </RowButton>
+      ) : null}
+
+      <RowButton label="Remove" compact={classic} onClick={() => props.onRemove(d.id)} danger>
+        <IconClose size={14} />
+      </RowButton>
+
+      <button
+        type="button"
+        onClick={toggle}
+        className={`grid place-items-center rounded-md text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink ${classic ? 'size-7' : 'size-9'}`}
+        aria-label={expanded ? 'Hide extra download information' : 'Show extra download information'}
+        title={expanded ? 'Hide extra information' : 'Show extra information'}
+        aria-expanded={expanded}
+      >
+        <svg
+          width={classic ? 13 : 15}
+          height={classic ? 13 : 15}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
+          aria-hidden
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+    </>
+  )
+
   return (
     <div
       data-status={d.status}
       onContextMenu={contextMenu.onContextMenu}
       className={[
-        'group relative border-b border-line px-4 py-3 transition-colors',
+        'group relative border-b border-line px-4 transition-colors',
+        classic ? 'py-1.5' : 'py-3',
         live ? 'bg-[color:var(--surface-2)]' : 'hover:bg-[color:var(--surface-3)]/50',
         expanded ? 'bg-[color:var(--surface-2)]' : ''
       ].join(' ')}
@@ -178,102 +366,37 @@ function DownloadRowComponent(props: Props): React.ReactElement {
         ].join(' ')}
       />
 
-      {/* Dense two-line row: icon, name + host, numbers, three actions. */}
+      {/* Classic: one dense table line. Moth: the two-line card row. */}
+      {classic ? (
+        <div className="flex items-center gap-3 py-0.5 pl-1">
+          {leadingVisual}
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">{nameContent}</div>
+            <StatusPill status={d.status} live={live} />
+          </div>
+          <span className="hidden w-24 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-muted lg:block" title="Total size">
+            {d.fileSize > 0 ? formatBytes(d.fileSize) : '—'}
+          </span>
+          <span className="w-14 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-ink-2" title="Completed">
+            {percentText}%
+          </span>
+          <span className="w-24 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-muted" title="Speed">
+            {live ? formatRate(d.speed) : '—'}
+          </span>
+          <span className="hidden w-16 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-muted lg:block" title="Time left">
+            {d.eta === null ? '—' : formatDuration(d.eta)}
+          </span>
+          <div className="flex w-40 shrink-0 items-center justify-end gap-0.5">{actions}</div>
+        </div>
+      ) : (
+      /* Dense two-line row: icon, name + host, numbers, three actions. */
       <div className="flex items-center gap-3 pl-1">
-        {fileIconUrl ? (
-          <img
-            src={fileIconUrl}
-            alt=""
-            title="Downloaded file icon"
-            width={32}
-            height={32}
-            className="size-8 shrink-0 rounded-lg bg-[color:var(--surface-3)] p-0.5 object-contain"
-            onError={() => setFailedFileIcon(true)}
-          />
-        ) : d.metadata?.artworkUrl ? (
-          <ArtworkThumb
-            artworkUrl={d.metadata.artworkUrl}
-            category={d.category}
-            completed={finished}
-            failed={failed}
-          />
-        ) : (
-          <CategoryBadge category={d.category} completed={finished} failed={failed} />
-        )}
+        {leadingVisual}
 
         {/* Line one: name. Line two: status pill + host. */}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <span
-              className="selectable truncate text-[14px] font-medium text-ink"
-              title={d.filename}
-            >
-              {d.filename}
-            </span>
-            {d.expectedChecksum ? (
-              <span
-                title={`${d.expectedChecksum.algorithm.toUpperCase()} digest to verify against`}
-                className="shrink-0 text-[color:var(--color-ok)]"
-              >
-                <IconShield size={12} />
-              </span>
-            ) : null}
-            {d.speedLimit ? (
-              <span
-                title={`Limited to ${formatRate(d.speedLimit)}`}
-                className="shrink-0 text-[color:var(--color-info)]"
-              >
-                <IconGauge size={12} />
-              </span>
-            ) : null}
-            {refreshOpen ? (
-              <RefreshLinkDialog
-                download={d}
-                onClose={() => setRefreshOpen(false)}
-                onSubmit={props.onRefreshUrl}
-              />
-            ) : null}
-            {detailsOpen ? (
-              <DownloadDetailsDialog
-                key={d.id}
-                download={d}
-                activeConnections={props.activeConnections}
-                developerMode={props.developerMode}
-                onClose={() => setDetailsOpen(false)}
-                onVerifyDownload={props.onVerifyDownload}
-                onSetSpeedLimit={props.onSetSpeedLimit}
-                onSetUploadSpeedLimit={props.onSetUploadSpeedLimit}
-                onSetTorrentFiles={props.onSetTorrentFiles}
-              />
-            ) : null}
-            {optionDialog === 'limit' ? (
-              <DownloadLimitDialog
-                initialSpeedLimit={d.speedLimit}
-                onClose={() => setOptionDialog(null)}
-                onSave={(speedLimit) => {
-                  props.onSetSpeedLimit(d.id, speedLimit)
-                  setOptionDialog(null)
-                }}
-              />
-            ) : optionDialog === 'priority' ? (
-              <DownloadPriorityDialog
-                initialPriority={d.priority}
-                onClose={() => setOptionDialog(null)}
-                onSave={(priority) => {
-                  props.onSetPriority(d.id, priority)
-                  setOptionDialog(null)
-                }}
-              />
-            ) : optionDialog === 'quota' ? (
-              <DownloadQuotaDialog
-                initialQuotaBytes={d.quotaBytes}
-                onClose={() => setOptionDialog(null)}
-                onSave={(quotaBytes) => {
-                  props.onSetQuota(d.id, quotaBytes)
-                  setOptionDialog(null)
-                }}
-              />
-            ) : null}
+            {nameContent}
           </div>
 
           <div className="mt-1 flex min-w-0 items-center gap-2 text-[12px] text-muted">
@@ -356,84 +479,12 @@ function DownloadRowComponent(props: Props): React.ReactElement {
         </div>
 
         {/* Actions: primary (pause/play/retry/open), close, expand. */}
-        <div className="flex shrink-0 items-center gap-1">
-          {!finished ? (
-            <button
-              type="button"
-              onClick={() => setDetailsOpen(true)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink"
-              aria-label={`Open download details for ${d.filename}`}
-              title="Open download details"
-            >
-              <IconChart size={14} />
-              <span>Details</span>
-            </button>
-          ) : null}
-          {live ? (
-            <RowButton label="Pause" onClick={() => props.onPause(d.id)}>
-              <IconPause size={14} />
-            </RowButton>
-          ) : d.status === 'review' ? (
-            <>
-              <RowButton label="Configure" onClick={() => props.onConfigureReview(d.id)}>
-                <IconGauge size={14} />
-              </RowButton>
-              <RowButton label="Start" onClick={() => props.onStartReview(d.id)} accent>
-                <IconPlay size={13} />
-              </RowButton>
-            </>
-          ) : finished ? (
-            <RowButton label="Open file" onClick={() => props.onOpenFile(d.id)}>
-              <IconExternal size={14} />
-            </RowButton>
-          ) : d.status === 'canceled' ? null : failed ? (
-            <RowButton label="Retry" onClick={() => props.onRetry(d.id)} accent>
-              <IconRetry size={14} />
-            </RowButton>
-          ) : (
-            <RowButton label="Resume" onClick={() => props.onResume(d.id)} accent>
-              <IconPlay size={13} />
-            </RowButton>
-          )}
-
-          {(failed || d.status === 'paused') && !youtubeTransfer ? (
-            <RowButton label="Replace link" onClick={() => setRefreshOpen(true)}>
-              <IconLink size={14} />
-            </RowButton>
-          ) : null}
-
-          <RowButton label="Remove" onClick={() => props.onRemove(d.id)} danger>
-            <IconClose size={14} />
-          </RowButton>
-
-          <button
-            type="button"
-            onClick={toggle}
-            className="grid size-9 place-items-center rounded-md text-ink-2 transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink"
-            aria-label={expanded ? 'Hide extra download information' : 'Show extra download information'}
-            title={expanded ? 'Hide extra information' : 'Show extra information'}
-            aria-expanded={expanded}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className={`transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
-              aria-hidden
-            >
-              <path d="m6 9 6 6 6-6" />
-            </svg>
-          </button>
-        </div>
+        <div className="flex shrink-0 items-center gap-1">{actions}</div>
       </div>
+      )}
 
       {/* Thin progress bar spanning the full row. */}
-      <div className="mt-2 pl-1">
+      <div className={`pl-1 ${classic ? 'mt-1' : 'mt-2'}`}>
         {d.status === 'connecting' || (live && d.fileSize <= 0) ? (
           <div className="bar">
             <div
@@ -620,6 +671,7 @@ function DownloadRowComponent(props: Props): React.ReactElement {
           </div>
         </div>
       ) : null}
+      {modalOverlays}
       <DownloadContextMenu
         download={d}
         position={contextMenu.position}
@@ -876,13 +928,15 @@ function RowButton({
   label,
   onClick,
   accent = false,
-  danger = false
+  danger = false,
+  compact = false
 }: {
   children: React.ReactNode
   label: string
   onClick: () => void
   accent?: boolean
   danger?: boolean
+  compact?: boolean
 }): React.ReactElement {
   const tone = danger
     ? 'hover:bg-[color:var(--color-bad-soft)] hover:text-[color:var(--color-bad)]'
@@ -895,7 +949,7 @@ function RowButton({
       onClick={onClick}
       title={label}
       aria-label={label}
-      className={`grid size-9 place-items-center rounded-md text-ink-2 transition-colors ${tone}`}
+      className={`grid place-items-center rounded-md text-ink-2 transition-colors ${compact ? 'size-7' : 'size-9'} ${tone}`}
     >
       {children}
     </button>

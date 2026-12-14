@@ -13,9 +13,9 @@ before trusting it.
 
 ## Screenshots
 
-| Queue | First run |
-|:---:|:---:|
-| ![Queue](docs/screenshots/queue.png) | ![First run](docs/screenshots/empty-state.png) |
+| Queue | First run | Classic layout |
+|:---:|:---:|:---:|
+| ![Queue](docs/screenshots/queue.png) | ![First run](docs/screenshots/empty-state.png) | ![Classic layout](docs/screenshots/classic-layout.png) |
 
 | Settings | Midnight |
 |:---:|:---:|

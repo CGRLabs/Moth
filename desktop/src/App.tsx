@@ -502,6 +502,8 @@ export function App(): React.ReactElement {
   // Derived from the sample window so the strip and the plot can never disagree.
   const currentSpeed = stats?.totalSpeed ?? 0
   const hasActiveTransfer = (stats?.activeDownloads ?? 0) > 0 || currentSpeed > 0
+  // Classic is an opt-in table presentation; the Moth card layout stays default.
+  const classicLayout = settings?.layout === 'classic'
   const peakSpeed = useMemo(
     () => samples.reduce((max, s) => Math.max(max, s.bytesPerSecond), 0),
     [samples]
@@ -510,6 +512,7 @@ export function App(): React.ReactElement {
     <DownloadRow
       key={download.id}
       download={download}
+      classic={classicLayout}
       developerMode={developerMode}
       activeConnections={store.connectionsById.get(download.id) ?? 0}
       onPause={onPause}
@@ -646,17 +649,19 @@ export function App(): React.ReactElement {
                 })}
               </div>
               <div className="flex shrink-0 items-center gap-0.5 border-l border-line pl-2">
-                <QueueAction label="Pause all downloads" onClick={onPauseAll}>
+                <QueueAction label="Pause all downloads" text="Pause all" showLabel={classicLayout} onClick={onPauseAll}>
                   <IconPause size={13} />
                 </QueueAction>
-                <QueueAction label="Resume all downloads" onClick={onResumeAll}>
+                <QueueAction label="Resume all downloads" text="Resume all" showLabel={classicLayout} onClick={onResumeAll}>
                   <IconPlay size={13} />
                 </QueueAction>
-                <QueueAction label="Re-check partial files on disk" onClick={onRescan}>
+                <QueueAction label="Re-check partial files on disk" text="Check files" showLabel={classicLayout} onClick={onRescan}>
                   <IconRefresh size={13} />
                 </QueueAction>
                 <QueueAction
                   label="Clear completed downloads"
+                  text="Clear done"
+                  showLabel={classicLayout}
                   onClick={onClearCompleted}
                   disabled={downloads.every((download) => download.status !== 'completed')}
                 >
@@ -782,6 +787,20 @@ export function App(): React.ReactElement {
                   {search.trim() || downloadFilter !== 'all' ? `${visibleDownloads.length} shown` : downloads.length}
                 </span>
               </div>
+              {classicLayout ? (
+                <div
+                  aria-hidden
+                  className="flex items-center gap-3 border-b border-line bg-[color:var(--surface-2)] py-1.5 pl-5 pr-4 text-[10.5px] font-semibold uppercase tracking-wide text-muted"
+                >
+                  <span className="size-8 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">File</span>
+                  <span className="hidden w-24 shrink-0 text-right lg:block">Size</span>
+                  <span className="w-14 shrink-0 text-right">Done</span>
+                  <span className="w-24 shrink-0 text-right">Speed</span>
+                  <span className="hidden w-16 shrink-0 text-right lg:block">Time left</span>
+                  <span className="w-40 shrink-0 text-right">Actions</span>
+                </div>
+              ) : null}
               <div>
                 {downloadItems.map((item) =>
                   item.type === 'group' ? (
@@ -968,11 +987,16 @@ function EmptyState({
 function QueueAction({
   children,
   label,
+  text,
+  showLabel = false,
   onClick,
   disabled = false
 }: {
   children: React.ReactNode
   label: string
+  /** Short visible label for the Classic toolbar. */
+  text?: string
+  showLabel?: boolean
   onClick: () => void
   disabled?: boolean
 }): React.ReactElement {
@@ -983,9 +1007,15 @@ function QueueAction({
       title={label}
       aria-label={label}
       disabled={disabled}
-      className="grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink disabled:pointer-events-none disabled:opacity-35"
+      className={[
+        'rounded-md text-muted transition-colors hover:bg-[color:var(--surface-3)] hover:text-ink disabled:pointer-events-none disabled:opacity-35',
+        showLabel
+          ? 'inline-flex h-7 items-center gap-1.5 px-2 text-[11.5px] font-medium'
+          : 'grid size-7 place-items-center'
+      ].join(' ')}
     >
       {children}
+      {showLabel && text ? <span className="whitespace-nowrap">{text}</span> : null}
     </button>
   )
 }

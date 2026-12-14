@@ -22,6 +22,7 @@ const settings = {
   notificationsEnabled: true,
   notifyOnDownloadComplete: true,
   theme: "graphite",
+  layout: "moth",
   accentColor: "#8b5cf6",
   logLevel: "info",
   confirmOnRemove: true,
