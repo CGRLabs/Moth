@@ -11,6 +11,16 @@ The core promise: **a download that resumes after a crash is never silently corr
 marked complete only after its bytes are `fsync`'d, and recovery re-digests what the database claims
 before trusting it.
 
+## Screenshots
+
+| Queue | First run |
+|:---:|:---:|
+| ![Queue](docs/screenshots/queue.png) | ![First run](docs/screenshots/empty-state.png) |
+
+| Settings | Moth Amber | Fieldnotes |
+|:---:|:---:|:---:|
+| ![Settings](docs/screenshots/settings.png) | ![Moth Amber](docs/screenshots/theme-amber.png) | ![Fieldnotes](docs/screenshots/theme-fieldnotes.png) |
+
 ## Layout
 
 ```
