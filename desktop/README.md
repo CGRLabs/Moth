@@ -1,13 +1,12 @@
 # Moth Desktop (Tauri v2 shell)
 
-The desktop frontend for the Rust rewrite: the existing React renderer from the
-TypeScript app, hosted in a Tauri v2 window and talking to the Rust engine over
-one generic IPC bridge.
+The desktop frontend for Moth: the React renderer in `src/`, hosted in a Tauri v2
+window and talking to the native Rust engine over one generic IPC bridge.
 
 ```
 desktop/
-  src/            React renderer (copied from Moth-DL/src/renderer/src)
-    shared/       shared domain/IPC types (copied from Moth-DL/src/shared)
+  src/            React renderer
+    shared/       shared domain/IPC types
     bridge.ts     installs window.moth on top of Tauri invoke/listen
   src-tauri/      Tauri v2 crate: one moth_dispatch command + event forwarding
 ```
@@ -33,7 +32,7 @@ Rust shell build (from `desktop/src-tauri`):
 cargo build
 ```
 
-Do not run packaging yet (M5); `npm run tauri build` is out of scope.
+Packaging is wired (M5): `npm run tauri build` produces the NSIS and MSI installers.
 
 ## How the bridge works
 
@@ -53,25 +52,25 @@ from `src/shared/ipc.ts`. Engine events are re-emitted with the original
 
 ## What is wired
 
-IPC methods backed by the current Rust engine:
+All 74 invoke channels declared in `src/shared/ipc.ts` are handled by
+`moth_dispatch` (plus three internal aliases: `moth:app:getPlaylistThumbnail`,
+`moth:torrent:listFiles`, `moth:diagnostic:renderer-error`). The main groups:
 
-| Renderer method | Rust engine call |
-|---|---|
-| `listDownloads` | `DownloadEngine::get_snapshots` |
-| `getDownload` | `DownloadEngine::get_snapshot` |
-| `addDownload` | `DownloadEngine::add` |
-| `pauseDownload` | `DownloadEngine::pause` |
-| `resumeDownload` | `DownloadEngine::resume` |
-| `cancelDownload` | `DownloadEngine::cancel` |
-| `retryDownload` | `DownloadEngine::retry` |
-| `removeDownload` | `DownloadEngine::remove` |
-| `getSettings` | app-settings JSON persisted in the `settings` table |
-| `getStats` | `DownloadEngine::get_stats` |
-| `listQueuePlans` | `QueuePlanRepository::list` |
-| `runRecovery` | `DownloadEngine::rescan(None)` |
+- downloads: add/stage/review, list/get, pause/resume/cancel/retry/remove,
+  pause-all/resume-all/clear-completed, priority, speed/upload limit, quota,
+  status, reorder/move, verify, refresh URL, torrent files/selection
+- engine: stats, recovery, disk rescan, queue plans
+- settings: read/write
+- app: paths/info, disk usage, media metadata get/set, media tag writing,
+  window actions, diagnostics, deeplinks, quit
+- Hugging Face: inspect/status/connect/disconnect/check access/download
+- extension: status/install/setup/token, open folder
+- media: duplicate check, playlist thumbnail, artwork protocol
 
-Every other IPC method rejects with
-`{ code: "PRECONDITION_FAILED", message: "Not implemented in the Rust rewrite yet", retryable: false }`.
+`moth:media:playlistPreview` and `moth:deeplink:register` answer with an
+"unavailable" error; browser-integration calls need the ingest server running.
+A channel the shell does not match falls back to
+`{ code: "PRECONDITION_FAILED", message: "Not implemented yet", retryable: false }`.
 
 Forwarded Tauri events:
 
@@ -82,9 +81,9 @@ Forwarded Tauri events:
 - `speedHistory` (1 Hz sample of aggregate speed)
 - `recoveryReport` (startup recovery summary replayed after mount, and after
   a manual `runRecovery`)
+- `settingsChanged` and `mediaUpdated` (after the matching IPC writes)
 
-Not forwarded yet: `settingsChanged`, `logLine`, `mediaUpdated`,
-`schedulerFired`, `themeChanged`.
+Not emitted yet: `downloadLog`, `logLine`, `schedulerFired`, `themeChanged`.
 
 ## Deliberate deviations
 
@@ -96,13 +95,11 @@ Not forwarded yet: `settingsChanged`, `logLine`, `mediaUpdated`,
 - The production CSP lives in `src-tauri/tauri.conf.json`, not in
   `index.html`, so Vite's dev server (React refresh preamble + HMR websocket)
   keeps working.
-- `stageDownload` is not aliased to `addDownload`: the renderer's Add dialog
-  uses it, so adding through the dialog reports the structured
-  "not implemented" error until the lead maps it.
 
 ## Layout notes
 
 `desktop/src-tauri/Cargo.toml` contains an empty `[workspace]` table: the repo
 root is a cargo workspace for the engine crates, and this crate is deliberately
-standalone. The Tauri crate depends on `moth-core`, `moth-db`, `moth-engine`
-and `moth-net` by path.
+standalone. The Tauri crate depends on the engine crates by path:
+`moth-core`, `moth-db`, `moth-engine`, `moth-huggingface`, `moth-ingest`,
+`moth-media-service`, `moth-net`, `moth-torrent` and `moth-video`.

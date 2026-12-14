@@ -16,4 +16,4 @@ cargo build
 Write-Host '=== GATE: cargo test ===' -ForegroundColor Cyan
 cargo test --workspace
 Write-Host ''
-Write-Host 'Gate finished. Continue from the "Next actions" in STATUS.md.' -ForegroundColor Green
+Write-Host 'Gate finished. Continue from "Remaining" / "Open items" in STATUS.md.' -ForegroundColor Green

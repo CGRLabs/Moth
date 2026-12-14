@@ -1,6 +1,6 @@
 # Status
 
-Updated: M3 nearly complete - torrent, media service, HF auth and the video pipeline landed.
+Updated: 2026-12-13 - full workspace gate re-run (602 tests green); status refreshed to match the code.
 
 ## Milestones
 
@@ -18,29 +18,35 @@ Updated: M3 nearly complete - torrent, media service, HF auth and the video pipe
 | Crate | State | Tests |
 |---|---|---|
 | moth-core | types, planner, rate limiter, backoff, plans, queue plans, torrent source parsing | 127 |
-| moth-db | SQLite driver, schema, repositories | 40 |
+| moth-db | SQLite driver, schema, repositories | 50 |
 | moth-net | probe / range / file HTTP transport | 32 |
-| moth-engine | writer, checksums, recovery, task, queue, plans, torrent routing | 42 |
-| moth-ingest | loopback ingest + agent API | 20 |
+| moth-engine | writer, checksums, recovery, task, queue, plans, torrent routing | 84 |
+| moth-ingest | loopback ingest + agent API | 38 |
 | moth-media | ID3 / MP4 / FLAC / Ogg tags, artwork | 67 |
 | moth-huggingface | URL parsing, tree inspection, batch requests, OS-vault auth | 52 |
-| moth-torrent | native librqbit engine | 42 |
+| moth-torrent | native librqbit engine | 43 |
 | moth-media-service | metadata precedence, artwork, tag writing | 16 |
 | moth-video | yt-dlp/ffmpeg pipeline, validation, helpers | 92 |
-| moth-app | `moth download`, `moth serve`, `moth hf` | build |
+| moth-app | `moth download`, `moth serve`, `moth hf`, `moth import` | build |
 
-`cargo test --workspace`: ~531 tests passing.
+`cargo test --workspace`: 601 tests passing (plus 1 doctest), re-run 2026-12-13. On a 16 GB
+machine use `-j 2`: default build parallelism can exhaust memory during test codegen.
 
 ## Desktop shell (`desktop/`)
 
 Tauri v2 hosting the React renderer with one `moth_dispatch` bridge.
-Wired: download lifecycle (add/stage/list/get/pause/resume/cancel/retry/remove),
-pause-all/resume-all/clear-completed, priority, speed limit, reorder, disk rescan,
-settings read+write, engine stats, queue plan list, recovery, Hugging Face
-inspect/status, media metadata get/set, media tag writing, and the
-`moth-artwork://` protocol with a completion-time media resolve hook.
-Still stubbed: torrent file views, media previews/playlists, HF download and
-connect, extension/window methods, clipboard/theme helpers.
+All 74 invoke channels declared in `desktop/src/shared/ipc.ts` are handled (plus
+three internal aliases): download lifecycle (add/stage/review/list/get/pause/
+resume/cancel/retry/remove), pause-all/resume-all/clear-completed, priority,
+speed/upload limit, quota, status, reorder/move, disk rescan + recovery, settings
+read+write, engine stats, queue plans, Hugging Face inspect/status/connect/
+disconnect/access/download, media metadata get/set, media tag writing, the
+`moth-artwork://` protocol with a completion-time media resolve hook, torrent
+file views/selection, extension install/status/token, window actions,
+diagnostics, deeplinks and app paths/info.
+Still unavailable: `moth:media:playlistPreview` and `moth:deeplink:register`;
+browser-integration calls need the ingest server running.
+Events not emitted yet: `download:log`, `log:line`, `scheduler:fired`, `theme:changed`.
 
 ## Proven end to end
 
@@ -56,8 +62,8 @@ connect, extension/window methods, clipboard/theme helpers.
 
 ## Remaining
 
-- Engine integration of the video pipeline (done).
-- Desktop IPC for torrent/video/media panels; extension media routing.
+- Media previews/playlists (`moth:media:playlistPreview`) and `moth:deeplink:register`.
+- Extension media routing; forwarding of the log, scheduler and theme events.
 - Media-page resolution for non-YouTube pages in the engine.
 
 - Known limits: v2-only magnets unsupported by librqbit; no live swarm test.

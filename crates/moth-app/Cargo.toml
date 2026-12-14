@@ -16,5 +16,4 @@ moth-ingest = { workspace = true }
 moth-net = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 uuid = { workspace = true }

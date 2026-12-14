@@ -896,6 +896,10 @@ export function App(): React.ReactElement {
           onClose={() => setShowSettings(false)}
           onSaved={() => store.notify('success', 'Settings saved')}
           onError={(message) => store.notify('error', message)}
+          onOpenBrowserIntegration={() => {
+            setShowSettings(false)
+            setLibraryView('browser')
+          }}
         />
       ) : null}
       {removePrompt ? (

@@ -15,6 +15,8 @@ interface Props {
   onClose: () => void
   onSaved: (settings: AppSettings) => void
   onError: (message: string) => void
+  /** Closes Settings and opens the full Browser Integration page. */
+  onOpenBrowserIntegration: () => void
 }
 
 const CATEGORIES: DownloadCategory[] = [
@@ -33,9 +35,11 @@ type DiagnosticFinding = {
   title: string
   detail: string
   action?: 'choose-folder' | 'enable-integration' | 'install-extension'
+  /** Shows a jump link to the Browser Integration page. */
+  integrationLink?: boolean
 }
 
-export function SettingsDialog({ settings, developerMode, onDeveloperModeChange, onClose, onSaved, onError }: Props): React.ReactElement {
+export function SettingsDialog({ settings, developerMode, onDeveloperModeChange, onClose, onSaved, onError, onOpenBrowserIntegration }: Props): React.ReactElement {
   const [draft, setDraft] = useState<AppSettings>(settings)
   const [saving, setSaving] = useState(false)
   const [diagnosing, setDiagnosing] = useState(false)
@@ -125,7 +129,8 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
             : ingest.enabled
               ? 'Integration is enabled but the local endpoint is not listening. Moth will try to start it again when enabled.'
               : 'Disabled. Turn it on if you use the browser extension or terminal API.',
-          ...(!ingest.running ? { action: 'enable-integration' as const } : {})
+          ...(!ingest.running ? { action: 'enable-integration' as const } : {}),
+          integrationLink: true
         },
         {
           level: !extension.supported || !extension.packaged || detectedBrowsers.length === 0
@@ -149,7 +154,8 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
           extension.packaged &&
           (unregisteredBrowsers.length > 0 || outdatedBrowsers.length > 0)
             ? { action: 'install-extension' as const }
-            : {})
+            : {}),
+          integrationLink: true
         },
         {
           level: 'info',
@@ -749,6 +755,15 @@ export function SettingsDialog({ settings, developerMode, onDeveloperModeChange,
                           : finding.action === 'enable-integration'
                             ? 'Enable integration'
                             : 'Register extension'}
+                      </button>
+                    ) : null}
+                    {finding.integrationLink ? (
+                      <button
+                        type="button"
+                        onClick={onOpenBrowserIntegration}
+                        className="ml-2 rounded border border-line px-1.5 py-0.5 font-medium text-[color:var(--color-brand-600)] hover:bg-[color:var(--surface-3)]"
+                      >
+                        Open Browser Integration
                       </button>
                     ) : null}
                   </span>

@@ -1,9 +1,8 @@
 # GUI parity baseline
 
-Screenshots of the TypeScript Moth Download Manager (v1.0.0), captured from a seeded
-throwaway profile. They are the visual reference the Rust rewrite must match when the
-UI shell lands (M4). Compare view by view, not pixel by pixel: layout, hierarchy,
-states and labels should agree.
+Screenshots of the earlier TypeScript Moth Download Manager (v1.0.0), captured from a seeded
+throwaway profile. They are the visual reference for the desktop UI. Compare view by view,
+not pixel by pixel: layout, hierarchy, states and labels should agree.
 
 | File | View |
 |---|---|
@@ -14,7 +13,7 @@ states and labels should agree.
 | `plans.png` | Download plans view |
 | `files.png` | Downloaded files view |
 
-Regenerate from the sibling `Moth-DL` checkout:
+Regenerate from a `Moth-DL` checkout (not present in this workspace):
 
 ```powershell
 npm run build

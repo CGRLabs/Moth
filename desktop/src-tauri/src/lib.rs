@@ -2535,7 +2535,7 @@ fn internal(message: impl Into<String>) -> Value {
 fn not_implemented() -> Value {
     json!({
         "code": "PRECONDITION_FAILED",
-        "message": "Not implemented in the Rust rewrite yet",
+        "message": "Not implemented yet",
         "retryable": false
     })
 }

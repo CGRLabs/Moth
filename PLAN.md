@@ -1,6 +1,6 @@
 # Plan
 
-Full Rust rewrite of Moth Download Manager. Milestones are sequential; each one ends with
+Moth Download Manager. Milestones are sequential; each one ends with
 `cargo test --workspace` green and a status update here.
 
 ## M0 - Skeleton and contracts
@@ -37,7 +37,7 @@ builds.
 
 Exit: interrupted downloads resume and the result is byte-identical; corrupt rows are dropped.
 
-## M3 - Feature parity modules
+## M3 - Feature modules
 
 - Media pipeline (yt-dlp/ffmpeg orchestration, staged output, full-decode validation).
 - Media tags (ID3v2.3, MP4, Vorbis) and artwork.
@@ -49,7 +49,7 @@ Exit: interrupted downloads resume and the result is byte-identical; corrupt row
 
 ## M4 - UI shell
 
-- Tauri v2 shell hosting the existing React renderer.
+- Tauri v2 shell hosting the React renderer.
 - Rust commands and event bridge for every IPC channel the renderer uses.
 - Flow mode, dialogs, plans, HF view all functional.
 
