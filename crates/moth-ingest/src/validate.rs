@@ -13,10 +13,16 @@
 use std::collections::BTreeMap;
 
 use moth_core::AddDownloadRequest;
+use moth_engine::{AudioOutputFormat, MediaRequestOptions, VideoCaptureFormat};
 use serde_json::{Map, Value};
 use url::Url;
 
 pub(crate) const MAX_URL_LENGTH: usize = 4096;
+
+/// Height cap used when the extension asks for a video without a quality.
+const DEFAULT_VIDEO_QUALITY: u32 = 720;
+/// Largest height cap the media pipeline accepts.
+const MAX_VIDEO_QUALITY: u32 = 4320;
 
 /// A validated `/ingest` payload.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -27,10 +33,11 @@ pub(crate) struct IngestPayload {
     pub cookies: Option<String>,
     pub user_agent: Option<String>,
     pub auto_start: bool,
-    // Media routing is not ported yet; these are validated for compatibility
-    // with the extension and then intentionally ignored.
+    /// Requested media shape (`video` or `audio`), when the extension sent one.
     pub format: Option<String>,
-    pub video_quality: Option<u64>,
+    /// Height cap for a video capture; validated to 1..=4320.
+    pub video_quality: Option<u32>,
+    /// Requested audio output (`source` or `mp3`).
     pub audio_format: Option<String>,
 }
 
@@ -46,16 +53,52 @@ impl IngestPayload {
         if let Some(user_agent) = self.user_agent {
             headers.insert("user-agent".to_string(), user_agent);
         }
-        // TODO(media): `format`, `videoQuality` and `audioFormat` are accepted
-        // but media routing is not ported to the Rust engine yet.
         // TODO(scheduler): `autoStart == false` should set `scheduled_start_at`
         // once the engine has a scheduler; for now the download is queued.
         AddDownloadRequest {
             url: self.url,
             filename: self.filename,
+            format: self.format,
+            video_quality: self.video_quality,
+            audio_format: self.audio_format,
             headers,
             ..AddDownloadRequest::default()
         }
+    }
+
+    /// Whether the extension asked for a media capture.
+    ///
+    /// Any of the media fields is enough: the extension normally sends
+    /// `format`, but a quality or audio output alone still selects media.
+    pub fn has_media_shape(&self) -> bool {
+        self.format.is_some() || self.video_quality.is_some() || self.audio_format.is_some()
+    }
+
+    /// The engine options for a media-shaped payload, or `None` for a plain
+    /// file request.
+    pub fn media_options(&self) -> Option<MediaRequestOptions> {
+        if !self.has_media_shape() {
+            return None;
+        }
+        let mut options = MediaRequestOptions::default();
+        if let Some(format) = self.format.as_deref() {
+            options.format = match format {
+                "audio" => VideoCaptureFormat::Audio,
+                _ => VideoCaptureFormat::Video,
+            };
+        }
+        options.video_quality = self.video_quality.unwrap_or(DEFAULT_VIDEO_QUALITY);
+        if let Some(audio_format) = self.audio_format.as_deref() {
+            options.audio_format = match audio_format {
+                "source" => AudioOutputFormat::Source,
+                _ => AudioOutputFormat::Mp3,
+            };
+        }
+        options.cookies = self.cookies.clone();
+        options.user_agent = self.user_agent.clone();
+        options.referer = self.referer.clone();
+        options.requested_filename = self.filename.clone();
+        Some(options)
     }
 }
 
@@ -157,21 +200,21 @@ fn optional_choice(
     }
 }
 
-fn optional_video_quality(record: &Map<String, Value>) -> Result<Option<u64>, String> {
-    const QUALITIES: [u64; 6] = [360, 480, 720, 1080, 1440, 2160];
+fn optional_video_quality(record: &Map<String, Value>) -> Result<Option<u32>, String> {
     match record.get("videoQuality") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => match number.as_u64() {
-            Some(value) if QUALITIES.contains(&value) => Ok(Some(value)),
-            _ => Err(
-                "Invalid \"videoQuality\" - expected 360, 480, 720, 1080, 1440, or 2160"
-                    .to_string(),
-            ),
-        },
-        Some(_) => Err(
-            "Invalid \"videoQuality\" - expected 360, 480, 720, 1080, 1440, or 2160".to_string(),
-        ),
+        Some(Value::Number(number)) => {
+            match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
+                Some(value) if (1..=MAX_VIDEO_QUALITY).contains(&value) => Ok(Some(value)),
+                _ => Err(invalid_video_quality()),
+            }
+        }
+        Some(_) => Err(invalid_video_quality()),
     }
+}
+
+fn invalid_video_quality() -> String {
+    format!("Invalid \"videoQuality\" - expected an integer from 1 to {MAX_VIDEO_QUALITY}")
 }
 
 #[cfg(test)]
@@ -248,29 +291,98 @@ mod tests {
 
     #[test]
     fn validates_media_shape_fields() {
-        assert!(
-            validate_ingest_request(json!({
-                "url": "https://example.com/a.bin",
-                "format": "audio",
-                "videoQuality": 2160,
-                "audioFormat": "mp3",
-            }))
-            .is_ok()
+        for quality in [1, 360, 2160, 4320] {
+            assert!(
+                validate_ingest_request(json!({
+                    "url": "https://example.com/a.bin",
+                    "format": "audio",
+                    "videoQuality": quality,
+                    "audioFormat": "mp3",
+                }))
+                .is_ok(),
+                "videoQuality {quality} should be accepted"
+            );
+        }
+        for body in [
+            json!({ "url": "https://example.com/a.bin", "format": "gif" }),
+            json!({ "url": "https://example.com/a.bin", "videoQuality": 0 }),
+            json!({ "url": "https://example.com/a.bin", "videoQuality": 4321 }),
+            json!({ "url": "https://example.com/a.bin", "videoQuality": "720" }),
+            json!({ "url": "https://example.com/a.bin", "videoQuality": 720.5 }),
+            json!({ "url": "https://example.com/a.bin", "audioFormat": "wav" }),
+        ] {
+            assert!(
+                validate_ingest_request(body.clone()).is_err(),
+                "{body} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn media_fields_survive_into_the_engine_request() {
+        let payload = validate_ingest_request(json!({
+            "url": "https://example.com/watch",
+            "format": "video",
+            "videoQuality": 1080,
+            "audioFormat": "mp3",
+        }))
+        .unwrap();
+        assert!(payload.has_media_shape());
+        let request = payload.into_add_request();
+        assert_eq!(request.format.as_deref(), Some("video"));
+        assert_eq!(request.video_quality, Some(1080));
+        assert_eq!(request.audio_format.as_deref(), Some("mp3"));
+    }
+
+    #[test]
+    fn media_options_reflect_the_payload() {
+        let payload = validate_ingest_request(json!({
+            "url": "https://example.com/watch",
+            "format": "audio",
+            "audioFormat": "source",
+            "filename": "song.mp3",
+            "referer": "https://example.com/page",
+            "cookies": "a=b",
+            "userAgent": "moth-test",
+        }))
+        .unwrap();
+        let options = payload.media_options().expect("media options");
+        assert_eq!(options.format, VideoCaptureFormat::Audio);
+        assert_eq!(options.audio_format, AudioOutputFormat::Source);
+        assert_eq!(
+            options.video_quality, DEFAULT_VIDEO_QUALITY,
+            "quality defaults when the extension sends none"
         );
-        assert!(
-            validate_ingest_request(json!({
-                "url": "https://example.com/a.bin",
-                "format": "gif",
-            }))
-            .is_err()
-        );
-        assert!(
-            validate_ingest_request(json!({
-                "url": "https://example.com/a.bin",
-                "videoQuality": 999,
-            }))
-            .is_err()
-        );
+        assert_eq!(options.requested_filename.as_deref(), Some("song.mp3"));
+        assert_eq!(options.referer.as_deref(), Some("https://example.com/page"));
+        assert_eq!(options.cookies.as_deref(), Some("a=b"));
+        assert_eq!(options.user_agent.as_deref(), Some("moth-test"));
+
+        let payload = validate_ingest_request(json!({
+            "url": "https://example.com/watch",
+            "format": "video",
+            "videoQuality": 2160,
+        }))
+        .unwrap();
+        let options = payload.media_options().expect("media options");
+        assert_eq!(options.format, VideoCaptureFormat::Video);
+        assert_eq!(options.video_quality, 2160);
+        assert_eq!(options.audio_format, AudioOutputFormat::Mp3);
+    }
+
+    #[test]
+    fn absent_media_fields_are_none_and_not_a_media_shape() {
+        let payload =
+            validate_ingest_request(json!({ "url": "https://example.com/a.bin" })).unwrap();
+        assert!(!payload.has_media_shape());
+        assert!(payload.media_options().is_none());
+        assert!(payload.format.is_none());
+        assert!(payload.video_quality.is_none());
+        assert!(payload.audio_format.is_none());
+        let request = payload.into_add_request();
+        assert!(request.format.is_none());
+        assert!(request.video_quality.is_none());
+        assert!(request.audio_format.is_none());
     }
 
     #[test]

@@ -26,6 +26,8 @@ import type {
   PreviewDownloadResult,
   MediaPlaylistPreview,
   SpeedSample,
+  SpecExecuteResult,
+  SpecResolveResult,
   DownloadVerificationResult
 } from './types.js'
 import type { MediaMetadataPatch, MediaMetadataView, MediaWriteResult } from './media.js'
@@ -81,6 +83,11 @@ export const IpcChannel = {
   RevealFile: 'moth:download:revealFile',
   OpenContainingFolder: 'moth:download:openFolder',
   OpenFile: 'moth:download:openFile',
+
+  // --- job specs ------------------------------------------------------------
+  ResolveSpec: 'moth:spec:resolve',
+  ExecuteSpec: 'moth:spec:execute',
+  GetSpecPrimer: 'moth:spec:primer',
 
   // --- settings & engine ----------------------------------------------------
   GetSettings: 'moth:settings:get',
@@ -331,6 +338,9 @@ export interface IpcInvokeMap {
   [IpcChannel.PreviewMediaPlaylist]: { req: PreviewDownloadRequest; res: MediaPlaylistPreview }
   [IpcChannel.GetPlaylistThumbnail]: { req: { url: string }; res: string | null }
   [IpcChannel.CheckMediaDuplicate]: { req: PreviewDownloadRequest; res: DuplicateMediaResult }
+  [IpcChannel.ResolveSpec]: { req: { spec: string }; res: SpecResolveResult }
+  [IpcChannel.ExecuteSpec]: { req: { spec: string }; res: SpecExecuteResult }
+  [IpcChannel.GetSpecPrimer]: { req: void; res: string }
   [IpcChannel.ListDownloads]: { req: void; res: DownloadSnapshot[] }
   [IpcChannel.GetDownload]: { req: { id: DownloadId }; res: DownloadSnapshot | null }
   [IpcChannel.GetDownloadFileIcon]: { req: { id: DownloadId }; res: string | null }

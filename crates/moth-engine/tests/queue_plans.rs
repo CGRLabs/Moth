@@ -12,8 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use moth_core::{
-    CreateQueuePlanRequest, Download, DownloadCategory, DownloadStatus, QueuePlan,
-    QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy, TransferSettings,
+    AddDownloadRequest, CreateQueuePlanRequest, Download, DownloadCategory, DownloadStatus,
+    QueuePlan, QueuePlanEndAction, QueuePlanMode, QueuePlanStatus, QueuePlanStrategy,
+    TransferSettings,
 };
 use moth_db::{schema::migrate, Database, DownloadRepository, QueuePlanRepository};
 use moth_engine::{DownloadEngine, EngineEvent};
@@ -766,4 +767,46 @@ async fn running_plan_is_restored_after_reopen() {
 
     engine.shutdown().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn scheduled_download_fires_when_its_time_arrives() {
+    let dir = TempDir::new("scheduled-start");
+    let db = test_db(&dir);
+    let engine = make_engine(&dir, db, 1);
+    let mut events = engine.subscribe();
+    let at = now_ms() + 1_200;
+    let download = engine
+        .add(AddDownloadRequest {
+            url: "http://127.0.0.1:9/scheduled.bin".to_owned(),
+            scheduled_start_at: Some(at),
+            ..AddDownloadRequest::default()
+        })
+        .expect("add scheduled download");
+    assert_eq!(download.status, DownloadStatus::Scheduled);
+
+    engine.start().await.expect("start");
+
+    let fired_at = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::SchedulerFired { id, at }) if id == download.id => break at,
+                Ok(_) | Err(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("scheduler:fired must fire when the start time arrives");
+    assert!(fired_at >= at, "the event carries the tick time");
+
+    assert!(
+        wait_for(
+            || status(&engine, &download.id) == DownloadStatus::Failed,
+            Duration::from_secs(20)
+        )
+        .await,
+        "the scheduled row must be attempted after firing (closed port -> Failed)"
+    );
+
+    engine.shutdown().await;
 }

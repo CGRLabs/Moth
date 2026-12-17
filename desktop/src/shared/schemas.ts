@@ -228,6 +228,11 @@ export const ingestRequestSchema = z.object({
 })
 
 export const previewDownloadSchema = z.object({ url: httpUrlSchema })
+
+/** A pasted Moth job spec. The shell parses and validates the document itself. */
+export const specRequestSchema = z.object({
+  spec: z.string().min(1).max(1_000_000)
+})
 export const playlistThumbnailSchema = z.object({
   url: z.string().url().max(2048).refine((value) => {
     try {

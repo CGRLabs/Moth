@@ -82,6 +82,8 @@ pub enum TaskEvent {
     },
     Failed { id: DownloadId, error: EngineError },
     Removed { id: DownloadId },
+    /// A line for the per-download log, mirrored to the UI.
+    Log { id: DownloadId, line: String },
 }
 
 /// Live progress for one active download.
@@ -291,6 +293,11 @@ impl DownloadTask {
             self.apply_metadata(&metadata).await?;
             if source_identity_changed {
                 warn!(id = %self.id, "Remote file identity changed; discarding saved chunk progress");
+                let _ = self.ctx.emit.send(TaskEvent::Log {
+                    id: self.id.clone(),
+                    line: "Remote file identity changed; saved chunk progress discarded"
+                        .to_string(),
+                });
                 self.replan().await?;
                 stored_chunks = {
                     let db = self.lock_db()?;
@@ -380,6 +387,10 @@ impl DownloadTask {
                     }
                     let delay = compute_backoff_delay(attempt, &BackoffOptions::default());
                     warn!(attempt, delay, error = %error, "Probe retrying");
+                    let _ = self.ctx.emit.send(TaskEvent::Log {
+                        id: self.id.clone(),
+                        line: format!("Probe retry {attempt} in {delay} ms: {error}"),
+                    });
                     self.sleep_cancelable(Duration::from_millis(delay)).await?;
                 }
             }
@@ -509,6 +520,7 @@ impl DownloadTask {
 
         let shared = Arc::new(SharedTransfer {
             id: self.id.clone(),
+            emit: self.ctx.emit.clone(),
             url: self.download.url.clone(),
             final_url: self.download.final_url.clone(),
             temp_path: self.download.temp_path.clone(),
@@ -810,6 +822,8 @@ impl DownloadTask {
 /// Transfer state shared by the worker tasks.
 struct SharedTransfer {
     id: DownloadId,
+    /// Task-event channel, so worker retries reach the per-download log.
+    emit: UnboundedSender<TaskEvent>,
     url: String,
     final_url: Option<String>,
     temp_path: String,
@@ -954,6 +968,13 @@ async fn download_chunk(shared: &Arc<SharedTransfer>, mut chunk: Chunk) -> Resul
                 }
                 let delay = compute_backoff_delay(attempt, &BackoffOptions::default());
                 warn!(chunk = chunk.index, attempt, delay, error = %error, "Chunk retry");
+                let _ = shared.emit.send(TaskEvent::Log {
+                    id: shared.id.clone(),
+                    line: format!(
+                        "Chunk {} retry {attempt} in {delay} ms: {error}",
+                        chunk.index
+                    ),
+                });
                 sleep_cancelable(shared, Duration::from_millis(delay)).await?;
                 if !shared.accept_ranges {
                     reset_chunk(shared, &mut chunk).await?;

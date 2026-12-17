@@ -305,7 +305,13 @@ async fn ingest(State(state): State<Arc<IngestState>>, body: Body) -> Response {
             return error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", message);
         }
     };
-    match state.engine.add(payload.into_add_request()) {
+    let media_options = payload.media_options();
+    let request = payload.into_add_request();
+    let added = match media_options {
+        Some(options) => state.engine.add_media(request, options),
+        None => state.engine.add(request),
+    };
+    match added {
         Ok(download) => {
             tracing::info!(url = %download.url, id = %download.id, "Accepted download from the browser extension");
             json_response(StatusCode::OK, json!({ "ok": true, "id": download.id }))

@@ -20,6 +20,7 @@ import type {
   DuplicateMediaResult,
   MediaPlaylistPreview,
   PreviewDownloadResult,
+  SpecResolveResult,
   VideoCaptureFormat,
   VideoQuality
 } from '@shared/types.js'
@@ -63,6 +64,12 @@ type PreviewState =
   | { status: 'ready'; preview: PreviewDownloadResult }
   | { status: 'error'; message: string }
 
+type SpecState =
+  | { status: 'idle' }
+  | { status: 'checking' }
+  | { status: 'ready'; result: SpecResolveResult }
+  | { status: 'error'; message: string }
+
 const isHttpUrl = (line: string): boolean => /^https?:\/\//i.test(line.trim())
 const isDownloadLink = (line: string): boolean =>
   isHttpUrl(line) || isTorrentSource(line) || isImportedTorrentFileUri(line)
@@ -93,6 +100,7 @@ export function AddDownloadDialog({
   } | null>(null)
   const [torrentFileError, setTorrentFileError] = useState<string | null>(null)
   const [preview, setPreview] = useState<PreviewState>({ status: 'idle' })
+  const [spec, setSpec] = useState<SpecState>({ status: 'idle' })
   const [kindOverride, setKindOverride] = useState<'direct' | 'page' | null>(
     initialRequest?.format ? 'page' : null
   )
@@ -122,7 +130,11 @@ export function AddDownloadDialog({
   const [authPassword, setAuthPassword] = useState('')
   const requestId = useRef(0)
 
-  const urls = splitUrls(text)
+  // A pasted JSON document is a Moth job spec: it replaces URL mode entirely,
+  // so no URL validation, torrent detection, or preview probe runs on it.
+  const specText = text.trim().startsWith('{') ? text : null
+  const specMode = specText !== null
+  const urls = specMode ? [] : splitUrls(text)
   const singleUrl = urls.length === 1 ? (urls[0] as string) : null
   const magnet = singleUrl ? parseMagnetUri(singleUrl) : null
   const torrentSource = singleUrl ? isTorrentSource(singleUrl) || isImportedTorrentFileUri(singleUrl) : false
@@ -255,6 +267,32 @@ export function AddDownloadDialog({
     }
   }, [singleUrl, initialRequest?.format, torrentSource, selectedTorrentFile])
 
+  // Spec text resolves on the same short debounce as a URL preview. The shared
+  // request id keeps a stale resolve from overwriting a newer one.
+  useEffect(() => {
+    if (specText === null) {
+      setSpec({ status: 'idle' })
+      return
+    }
+    const id = requestId.current + 1
+    requestId.current = id
+    setSpec({ status: 'checking' })
+    const timer = setTimeout(() => {
+      void window.moth.invoke.resolveSpec({ spec: specText }).then(
+        (result) => {
+          if (requestId.current === id) setSpec({ status: 'ready', result })
+        },
+        (err: unknown) => {
+          if (requestId.current === id) setSpec({ status: 'error', message: describe(err) })
+        }
+      )
+    }, 450)
+    return () => {
+      clearTimeout(timer)
+      if (requestId.current === id) requestId.current += 1
+    }
+  }, [specText])
+
   const effectiveKind =
     kindOverride ??
     (preview.status === 'ready'
@@ -285,7 +323,13 @@ export function AddDownloadDialog({
     }
   }, [singleUrl, isPage, automaticPlaylistUrl])
 
+  const specSelectedCount =
+    spec.status === 'ready'
+      ? spec.result.jobs.reduce((total, job) => total + job.selectedCount, 0)
+      : 0
+
   const primaryLabel = (): string => {
+    if (specMode) return `Add ${specSelectedCount} file${specSelectedCount === 1 ? '' : 's'}`
     if (playlistLoading) return 'Reading playlist…'
     if (playlist) return `Add ${selectedPlaylistIds.size} playlist items`
     if (batch) return `Add ${urls.length} links`
@@ -298,11 +342,12 @@ export function AddDownloadDialog({
     return urls.length === 1 ? 'Download' : 'Add'
   }
 
-  const canSubmit =
-    urls.length > 0 &&
-    invalid.length === 0 &&
-    !playlistLoading &&
-    (!playlist || selectedPlaylistIds.size > 0)
+  const canSubmit = specMode
+    ? spec.status === 'ready' && specSelectedCount > 0
+    : urls.length > 0 &&
+      invalid.length === 0 &&
+      !playlistLoading &&
+      (!playlist || selectedPlaylistIds.size > 0)
 
   const buildRequest = (url: string): AddDownloadRequest => {
     const request: AddDownloadRequest = { url }
@@ -391,7 +436,26 @@ export function AddDownloadDialog({
     (entry) => !playlistOnlyNew || !entry.alreadyDownloaded
   ) ?? []
 
+  const copySpecPrimer = async (): Promise<void> => {
+    try {
+      const primer = await window.moth.invoke.getSpecPrimer()
+      await navigator.clipboard.writeText(primer)
+    } catch (err) {
+      onError(describe(err))
+    }
+  }
+
   const submit = async (): Promise<void> => {
+    if (specMode) {
+      if (spec.status !== 'ready' || specSelectedCount === 0) return
+      try {
+        await window.moth.invoke.executeSpec({ spec: text })
+        onClose()
+      } catch (err) {
+        onError(describe(err))
+      }
+      return
+    }
     if (urls.length === 0) {
       onError('Paste a file, media, or BitTorrent magnet link first')
       return
@@ -433,7 +497,7 @@ export function AddDownloadDialog({
     <Modal
       title={reviewId ? 'Configure download' : 'Add a download'}
       subtitle={reviewId ? 'Adjust the options before you start this download.' : 'Paste a link. Moth will take it from there.'}
-      wide={batch || Boolean(playlist) || automaticPlaylistUrl}
+      wide={specMode || batch || Boolean(playlist) || automaticPlaylistUrl}
       onClose={onClose}
       footer={
         <>
@@ -464,15 +528,15 @@ export function AddDownloadDialog({
             setTorrentFileError(null)
           }}
           readOnly={Boolean(reviewId)}
-          rows={batch ? 3 : 1}
+          rows={specMode || batch ? 3 : 1}
           spellCheck={false}
           autoFocus
           placeholder="https://example.com/file.zip or magnet:?xt=urn:btih:…"
           className={`${inputClass} min-h-12 resize-y rounded-xl px-3 py-3 font-mono text-sm`}
         />
       </Field>
-      {!reviewId && !batch ? (
-        <div className="-mt-2 mb-3">
+      <div className="-mt-2 mb-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+        {!reviewId && !batch && !specMode ? (
           <button
             type="button"
             onClick={() => {
@@ -490,44 +554,120 @@ export function AddDownloadDialog({
           >
             Choose a .torrent file…
           </button>
-          {torrentFileError ? (
-            <p role="alert" className="mt-1 text-[11px] text-[color:var(--color-bad)]">{torrentFileError}</p>
-          ) : null}
-        </div>
-      ) : null}
+        ) : null}
+        <button
+          type="button"
+          onClick={() => void copySpecPrimer()}
+          className="text-[11px] font-semibold text-ink-2 underline decoration-dotted underline-offset-2 hover:text-ink"
+        >
+          Copy AI instructions
+        </button>
+        {torrentFileError ? (
+          <p role="alert" className="text-[11px] text-[color:var(--color-bad)]">{torrentFileError}</p>
+        ) : null}
+      </div>
 
       <p className="mb-2 -mt-2 text-[11px] text-muted">
         {defaultDirectory ? `Downloads go to ${defaultDirectory}` : 'Choose a destination in Settings.'}
       </p>
 
-      {invalid.length > 0 ? (
+      {specMode ? (
+        <div className="animate-slide-down space-y-2">
+          {spec.status === 'checking' ? (
+            <p role="status" className="flex items-center gap-2 text-xs text-muted">
+              <span className="size-1.5 animate-pulse-soft rounded-full bg-[color:var(--color-brand-500)]" />
+              Checking the spec…
+            </p>
+          ) : null}
+          {spec.status === 'error' ? (
+            <p role="alert" className="rounded-lg border border-[color:var(--color-bad)]/40 bg-[color:var(--color-bad)]/10 px-3 py-2 text-xs text-ink">
+              {spec.message}
+            </p>
+          ) : null}
+          {spec.status === 'ready' && spec.result.jobs.length === 0 ? (
+            <p className="text-xs text-muted">The spec didn’t match any jobs.</p>
+          ) : null}
+          {spec.status === 'ready'
+            ? spec.result.jobs.map((job, jobIndex) => (
+                <div
+                  key={`${job.source}-${jobIndex}`}
+                  className="rounded-lg border border-line bg-[color:var(--surface-2)] px-3 py-2.5"
+                >
+                  <p className="truncate font-mono text-xs font-semibold text-ink" title={job.source}>
+                    {job.source}
+                  </p>
+                  {job.title ? (
+                    <p className="mt-0.5 truncate text-xs text-ink-2" title={job.title}>{job.title}</p>
+                  ) : null}
+                  <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted">
+                    <span>
+                      {job.selectedCount} file{job.selectedCount === 1 ? '' : 's'} - {formatBytes(job.totalBytes)}
+                    </span>
+                    {job.planName ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>Plan: {job.planName}</span>
+                      </>
+                    ) : null}
+                    {job.excludedCount > 0 ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>{job.excludedCount} excluded</span>
+                      </>
+                    ) : null}
+                  </p>
+                  {job.unmatchedInclude.map((pattern, index) => (
+                    <p key={`include-${index}`} className="mt-1 text-[11px] text-[color:var(--color-warn)]">
+                      Unmatched include pattern: <span className="font-mono">{pattern}</span>
+                    </p>
+                  ))}
+                  {job.unmatchedFocus.map((pattern, index) => (
+                    <p key={`focus-${index}`} className="mt-1 text-[11px] text-[color:var(--color-warn)]">
+                      Unmatched focus pattern: <span className="font-mono">{pattern}</span>
+                    </p>
+                  ))}
+                  {job.warnings.map((warning, index) => (
+                    <p key={`warning-${index}`} className="mt-1 text-[11px] text-[color:var(--color-warn)]">
+                      {warning}
+                    </p>
+                  ))}
+                  {job.truncated ? (
+                    <p className="mt-1 text-[11px] text-muted">The file list was truncated.</p>
+                  ) : null}
+                </div>
+              ))
+            : null}
+        </div>
+      ) : null}
+
+      {!specMode && invalid.length > 0 ? (
         <p className="rounded-lg border border-[color:var(--color-bad)]/40 bg-[color:var(--color-bad)]/10 px-3 py-2 text-xs text-ink">
           That doesn’t look like a supported http(s), BitTorrent magnet, or .torrent URL: <span className="font-mono">{invalid[0]}</span>
         </p>
       ) : null}
 
-      {batch ? (
+      {!specMode && batch ? (
         <div className="animate-slide-down rounded-lg border border-line bg-[color:var(--surface-2)] px-3 py-2.5 text-xs text-ink-2">
           <span className="font-semibold text-ink">{urls.length} links</span> — they’ll queue one by
           one with the same settings. Tip: paste a single video page alone to pick Video / MP3.
         </div>
       ) : null}
 
-      {!batch && preview.status === 'checking' ? (
+      {!specMode && !batch && preview.status === 'checking' ? (
         <p role="status" className="animate-slide-down flex items-center gap-2 text-xs text-muted">
           <span className="size-1.5 animate-pulse-soft rounded-full bg-[color:var(--color-brand-500)]" />
           Checking the link…
         </p>
       ) : null}
 
-      {!batch && preview.status === 'error' ? (
+      {!specMode && !batch && preview.status === 'error' ? (
         <p className="animate-slide-down rounded-lg border border-line bg-[color:var(--surface-2)] px-3 py-2 text-xs text-ink-2">
           Couldn’t read the details ({preview.message}) — you can still hit Download and we’ll try
           directly.
         </p>
       ) : null}
 
-      {!batch && preview.status === 'ready' && effectiveKind === 'direct' ? (
+      {!specMode && !batch && preview.status === 'ready' && effectiveKind === 'direct' ? (
         <div key="file-details" className="animate-slide-down rounded-lg border border-line bg-[color:var(--surface-2)] px-3 py-2.5">
           <p className="truncate font-mono text-xs font-semibold text-ink" title={preview.preview.filename}>
             {preview.preview.filename}
@@ -569,7 +709,7 @@ export function AddDownloadDialog({
         </div>
       ) : null}
 
-      {!batch && preview.status === 'ready' && isTorrent ? (
+      {!specMode && !batch && preview.status === 'ready' && isTorrent ? (
         <div className="animate-slide-down rounded-lg border border-line bg-[color:var(--surface-2)] px-3 py-2.5">
           <p className="truncate font-mono text-xs font-semibold text-ink" title={preview.preview.filename}>
             {preview.preview.filename}
@@ -580,7 +720,7 @@ export function AddDownloadDialog({
         </div>
       ) : null}
 
-      {!batch && preview.status === 'ready' && isPage ? (
+      {!specMode && !batch && preview.status === 'ready' && isPage ? (
         <div key={`media-details-${singleUrl}`} className="animate-slide-down">
           {singleUrl ? (
             <div className="mb-3 rounded-lg border border-line bg-[color:var(--surface-2)] p-3">
@@ -834,6 +974,7 @@ export function AddDownloadDialog({
         </div>
       ) : null}
 
+      {!specMode ? (
       <details
         open={advancedOpen}
         onToggle={(event) => setAdvancedOpen((event.target as HTMLDetailsElement).open)}
@@ -944,6 +1085,7 @@ export function AddDownloadDialog({
           ) : null}
         </div>
       </details>
+      ) : null}
     </Modal>
   )
 }

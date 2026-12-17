@@ -484,6 +484,31 @@ export interface PreviewDownloadResult {
   undetermined: boolean
 }
 
+/** One job in a pasted Moth job spec, resolved before anything is queued. */
+export interface SpecJobPreview {
+  source: string
+  title: string | null
+  repoUrl: string | null
+  selected: string[]
+  selectedCount: number
+  totalBytes: number
+  unmatchedInclude: string[]
+  unmatchedFocus: string[]
+  excludedCount: number
+  truncated: boolean
+  planName: string | null
+  warnings: string[]
+}
+
+export interface SpecResolveResult {
+  jobs: SpecJobPreview[]
+}
+
+export interface SpecExecuteResult {
+  downloads: { id: string; filename: string; fileSize: number; acceptRanges: boolean }[]
+  plans: QueuePlan[]
+}
+
 export interface SystemPaths {
   userData: string
   downloads: string

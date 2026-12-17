@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use moth_ingest::watcher::{
-    DetectedDownload, FolderWatcher, FolderWatcherConfig, is_partial,
-};
+use moth_ingest::watcher::{DetectedDownload, FolderWatcher, FolderWatcherConfig, is_partial};
 
 struct TempDir(PathBuf);
 
@@ -38,7 +36,10 @@ impl Drop for TempDir {
     }
 }
 
-fn collector() -> (Arc<Mutex<Vec<DetectedDownload>>>, moth_ingest::watcher::DetectCallback) {
+fn collector() -> (
+    Arc<Mutex<Vec<DetectedDownload>>>,
+    moth_ingest::watcher::DetectCallback,
+) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let callback: moth_ingest::watcher::DetectCallback =
@@ -133,8 +134,11 @@ fn browser_partial_suffixes_are_ignored_until_renamed() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(count(&seen), 0, "partial files are still growing");
 
-    std::fs::rename(dir.path().join("a.crdownload"), dir.path().join("archive.zip"))
-        .expect("rename finished download");
+    std::fs::rename(
+        dir.path().join("a.crdownload"),
+        dir.path().join("archive.zip"),
+    )
+    .expect("rename finished download");
     assert!(wait_until(Duration::from_secs(5), || count(&seen) == 1));
     assert_eq!(seen.lock().expect("seen lock")[0].filename, "archive.zip");
     drop(watcher);
@@ -154,8 +158,11 @@ fn files_that_predate_the_watcher_are_not_adopted() {
     // browser finishes it under its final name.
     std::fs::write(dir.path().join("in-flight.crdownload"), vec![1u8; 128]).expect("write partial");
     std::thread::sleep(Duration::from_millis(150));
-    std::fs::rename(dir.path().join("in-flight.crdownload"), dir.path().join("in-flight.iso"))
-        .expect("rename");
+    std::fs::rename(
+        dir.path().join("in-flight.crdownload"),
+        dir.path().join("in-flight.iso"),
+    )
+    .expect("rename");
     assert!(wait_until(Duration::from_secs(5), || count(&seen) == 1));
     assert_eq!(seen.lock().expect("seen lock")[0].filename, "in-flight.iso");
     drop(watcher);

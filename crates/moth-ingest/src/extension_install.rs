@@ -28,8 +28,7 @@ pub const EXTENSION_DIR_NAME: &str = "extension";
 /// Desktop folder the manual-install walkthrough is staged into.
 pub const SETUP_FOLDER_NAME: &str = "Moth Chrome Extension Setup";
 /// Guide files copied next to the unpacked extension.
-pub const SETUP_GUIDE_FILES: [&str; 4] =
-    ["INSTALL.html", "step-1.svg", "step-2.svg", "step-3.svg"];
+pub const SETUP_GUIDE_FILES: [&str; 4] = ["INSTALL.html", "step-1.svg", "step-2.svg", "step-3.svg"];
 
 /// Chromium browsers Moth can register its companion extension with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,10 +123,7 @@ pub fn user_data_dir(def: &BrowserDef, local_app_data: &Path) -> PathBuf {
 
 /// Which known browsers look installed. `exists` is injected for tests so the
 /// check never depends on the machine running the test.
-pub fn detect_browsers(
-    local_app_data: &Path,
-    exists: &dyn Fn(&Path) -> bool,
-) -> Vec<BrowserId> {
+pub fn detect_browsers(local_app_data: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<BrowserId> {
     BROWSER_DEFS
         .iter()
         .filter(|def| exists(&user_data_dir(def, local_app_data)))
@@ -192,7 +188,9 @@ impl RegistryWriter for RegExeWriter {
             return Err("Registry install is only supported on Windows".to_string());
         }
         if !is_documented_registry_key(key) || !matches!(name, "path" | "version") {
-            return Err(format!("Refusing to write an undocumented registry key: {key}"));
+            return Err(format!(
+                "Refusing to write an undocumented registry key: {key}"
+            ));
         }
         let output = std::process::Command::new("reg.exe")
             .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
@@ -347,8 +345,7 @@ pub fn read_extension_identity(
     let Some(id_path) = find_asset(resources_dir, Path::new(EXTENSION_ID_FILE)) else {
         return Ok(None);
     };
-    let Some(manifest_path) =
-        find_asset(resources_dir, &Path::new("chrome").join("manifest.json"))
+    let Some(manifest_path) = find_asset(resources_dir, &Path::new("chrome").join("manifest.json"))
     else {
         return Ok(None);
     };
@@ -365,9 +362,7 @@ pub fn read_extension_identity(
         .get("version")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            ExtensionInstallError::InvalidManifest(
-                "Extension manifest has no version".to_string(),
-            )
+            ExtensionInstallError::InvalidManifest("Extension manifest has no version".to_string())
         })?;
     validate_extension_version(version)?;
     let Some(root) = manifest_path.parent().and_then(Path::parent) else {
@@ -567,9 +562,10 @@ pub fn install_extension(
             continue;
         }
         let label = browser_def(command.browser).label.to_string();
-        let outcome = command.values.iter().try_for_each(|value| {
-            writer.write_value(&command.key, value.name, &value.data)
-        });
+        let outcome = command
+            .values
+            .iter()
+            .try_for_each(|value| writer.write_value(&command.key, value.name, &value.data));
         results.push(match outcome {
             Ok(()) => InstallPerBrowserResult {
                 browser: command.browser,
@@ -640,8 +636,8 @@ pub fn prepare_extension_setup(
     copy_dir(&source_root.join("chrome"), &extension_target)?;
     for filename in SETUP_GUIDE_FILES {
         let guide = resolve_within(&source_root.join("setup-guide"), &[filename])?;
-        let content =
-            std::fs::read(&guide).map_err(|_| ExtensionInstallError::MissingSetupGuide(filename))?;
+        let content = std::fs::read(&guide)
+            .map_err(|_| ExtensionInstallError::MissingSetupGuide(filename))?;
         let target = resolve_within(&target_root, &[filename])?;
         std::fs::write(target, content)?;
     }
@@ -726,10 +722,8 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "moth-extension-{tag}-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("moth-extension-{tag}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -865,10 +859,7 @@ mod tests {
         let env = env(root.path());
         write_package(&env.resources_dir, &"a".repeat(32), "1.0.0");
         let stable = stable_crx_path(&env.app_data_dir).expect("stable path");
-        let chrome_key = format!(
-            r"HKCU\Software\Google\Chrome\Extensions\{}",
-            "a".repeat(32)
-        );
+        let chrome_key = format!(r"HKCU\Software\Google\Chrome\Extensions\{}", "a".repeat(32));
         let edge_key = format!(
             r"HKCU\Software\Microsoft\Edge\Extensions\{}",
             "a".repeat(32)
@@ -940,10 +931,12 @@ mod tests {
             assert!(status.supported);
             assert!(!status.packaged);
             assert_eq!(status.extension_id, None);
-            assert!(status
-                .browsers
-                .iter()
-                .all(|browser| !browser.registered && browser.current_version.is_none()));
+            assert!(
+                status
+                    .browsers
+                    .iter()
+                    .all(|browser| !browser.registered && browser.current_version.is_none())
+            );
         }
     }
 
@@ -956,13 +949,8 @@ mod tests {
         let env = env(root.path());
         write_package(&env.resources_dir, &"b".repeat(32), "2.0.0");
         let mut registry = FakeRegistry::default();
-        let result = install_extension(
-            &env,
-            &[BrowserId::Chrome],
-            &mut registry,
-            &|_: &Path| true,
-        )
-        .expect("install");
+        let result = install_extension(&env, &[BrowserId::Chrome], &mut registry, &|_: &Path| true)
+            .expect("install");
         assert!(result.supported);
         assert!(result.restart_required);
         assert_eq!(result.results.len(), 1);

@@ -79,6 +79,44 @@ const huggingFaceInspection = {
   note: "Metadata is visible. Accept the conditions on Hugging Face, then hand off with the browser extension."
 };
 
+const specPrimer = `Moth job spec: paste this JSON into Moth's Add dialog to queue a batch of downloads; "spec" is the format version (1) and each entry in "jobs" is one download.
+
+Every job needs an http(s) "source"; optional "select" filters the files inside it with glob lists (include, exclude, focus): * stops at "/", ** crosses folders, ? is one character, and a pattern without "/" matches a file name at any depth.
+
+Example:
+{"spec":1,"jobs":[{"source":"https://huggingface.co/stabilityai/stable-fast-3d/tree/main","select":{"include":["*.safetensors","config.json"],"exclude":["training/**"],"focus":["model.safetensors"]},"options":{"destination":"models/stable-fast-3d","connections":8,"speedLimit":5242880},"plan":{"name":"SF3D model","mode":"window","durationMinutes":120}}]}`;
+
+const specResolveResult = {
+  jobs: [
+    {
+      source: "https://huggingface.co/datasets/Vyber07/cyber-security",
+      title: "Vyber07/cyber-security",
+      repoUrl: "https://huggingface.co/datasets/Vyber07/cyber-security",
+      selected: ["CyberSec-Dataset_escaped.jsonl", "220426-CyberSec-Dataset_escaped.jsonl"],
+      selectedCount: 2,
+      totalBytes: 626078189,
+      unmatchedInclude: ["*.safetensors"],
+      unmatchedFocus: [],
+      excludedCount: 1,
+      truncated: false,
+      planName: "Night queue",
+      warnings: ["README.md was excluded by the spec"]
+    }
+  ]
+};
+
+const specExecuteResult = {
+  downloads: [
+    {
+      id: "fixture-spec-1",
+      filename: "CyberSec-Dataset_escaped.jsonl",
+      fileSize: 195078189,
+      acceptRanges: true
+    }
+  ],
+  plans: []
+};
+
 const invoke = new Proxy({}, {
   get: (_target, key) => {
     if (key === "listDownloads" || key === "listQueuePlans") {
@@ -98,6 +136,9 @@ const invoke = new Proxy({}, {
     if (key === "disconnectHuggingFace") return () => Promise.resolve(huggingFaceStatus);
     if (key === "checkHuggingFaceAccess") return () => Promise.resolve({ allowed: false, message: "Gated repository" });
     if (key === "openHuggingFaceTokenPage" || key === "openHuggingFaceRepo") return () => Promise.resolve();
+    if (key === "resolveSpec") return () => Promise.resolve(specResolveResult);
+    if (key === "executeSpec") return () => Promise.resolve(specExecuteResult);
+    if (key === "getSpecPrimer") return () => Promise.resolve(specPrimer);
     return () => Promise.resolve(undefined);
   },
 });

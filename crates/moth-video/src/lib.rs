@@ -22,6 +22,7 @@ pub mod download;
 pub mod extract;
 pub mod helpers;
 pub mod paths;
+pub mod playlist;
 pub mod process;
 pub mod resolve;
 pub mod transcode;
@@ -51,6 +52,10 @@ pub use helpers::{
 pub use paths::{
     ensure_dir, is_within, make_executable, normalize_path, path_exists, promote_staged,
     resolve_within, sanitize_filename,
+};
+pub use playlist::{
+    MAX_PLAYLIST_ENTRIES, PlaylistEntry, PlaylistPreview, PlaylistPreviewOptions,
+    build_yt_dlp_playlist_args, parse_yt_dlp_playlist_dump, resolve_playlist,
 };
 pub use process::{LineSink, ProcessOutput, ProcessRequest, ProcessRunner, StdProcessRunner};
 pub use resolve::{

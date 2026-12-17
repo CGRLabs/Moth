@@ -21,8 +21,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -263,7 +263,10 @@ fn seed_existing(folders: &[PathBuf]) -> HashMap<PathBuf, Instant> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_file = entry.metadata().map(|metadata| metadata.is_file()).unwrap_or(false);
+            let is_file = entry
+                .metadata()
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false);
             if is_file && !is_partial(&path) {
                 delivered.insert(path, seeded_at);
             }
@@ -279,9 +282,7 @@ pub fn is_partial(path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    PARTIAL_SUFFIXES
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    PARTIAL_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn file_name(path: &Path) -> String {

@@ -43,8 +43,8 @@ use tracing::{info, warn};
 
 use crate::recovery::{run_recovery, verify_against_disk, RecoveryOptions, RecoveryReport};
 use crate::task::{
-    category_for, filename_from_content_disposition, filename_from_url, sanitize_filename,
-    DownloadTask, TaskContext, TaskEvent, TaskProgress,
+    AuthHeaderProvider, category_for, filename_from_content_disposition, filename_from_url,
+    sanitize_filename, DownloadTask, TaskContext, TaskEvent, TaskProgress,
 };
 use crate::torrent_task::{
     torrent_download_dir, torrent_metainfo_path, TorrentContext, TorrentControl,
@@ -65,6 +65,10 @@ pub enum EngineEvent {
     Finished { id: DownloadId, final_path: String },
     Failed { id: DownloadId, code: ErrorCode, message: String },
     Removed { id: DownloadId },
+    /// A scheduled start time arrived and the download was queued.
+    SchedulerFired { id: DownloadId, at: i64 },
+    /// A human-readable log line belonging to one download.
+    DownloadLog { id: DownloadId, line: String },
     QueueChanged,
     QueuePlansChanged(Vec<QueuePlan>),
 }
@@ -121,6 +125,9 @@ struct EngineInner {
     /// Media choices for rows added through `add_media`, kept until the row
     /// completes or is removed so a resume/retry reuses them.
     media_requests: StdMutex<HashMap<DownloadId, PendingMedia>>,
+    /// Per-download auth header providers, resolved at request time so
+    /// credentials never enter the database row. In-memory only.
+    auth_providers: StdMutex<HashMap<DownloadId, AuthHeaderProvider>>,
     /// In-flight review lookups, so `start_review_download` can wait for the
     /// probe the stage began. Removed by the lookup task itself when it ends.
     review_lookups: StdMutex<HashMap<DownloadId, tokio::task::JoinHandle<()>>>,
@@ -162,6 +169,7 @@ impl DownloadEngine {
             torrent: Arc::new(AsyncMutex::new(None)),
             parked: Arc::new(StdMutex::new(HashMap::new())),
             media_requests: StdMutex::new(HashMap::new()),
+            auth_providers: StdMutex::new(HashMap::new()),
             review_lookups: StdMutex::new(HashMap::new()),
             video_options: StdMutex::new(None),
         });
@@ -188,6 +196,10 @@ impl DownloadEngine {
                         message: error.message.clone(),
                     },
                     TaskEvent::Removed { id } => EngineEvent::Removed { id: id.clone() },
+                    TaskEvent::Log { id, line } => EngineEvent::DownloadLog {
+                        id: id.clone(),
+                        line: line.clone(),
+                    },
                 };
                 let _ = forwarder.events.send(mapped);
             }
@@ -219,12 +231,13 @@ impl DownloadEngine {
                 .map_err(db_error)?
                 .into_iter()
                 .filter(|download| {
+                    // Scheduled rows wait for `tick_scheduled_downloads`;
+                    // enqueueing them here would start them early.
                     matches!(
                         download.status,
                         DownloadStatus::Queued
                             | DownloadStatus::Connecting
                             | DownloadStatus::Downloading
-                            | DownloadStatus::Scheduled
                     )
                 })
                 .map(|download| download.id)
@@ -260,7 +273,25 @@ impl DownloadEngine {
 
     /// Adds a download and queues it.
     pub fn add(&self, request: AddDownloadRequest) -> Result<Download, EngineError> {
-        self.insert_download(request, None)
+        self.insert_download(request, None, None)
+    }
+
+    /// Adds a download with an auth header provider resolved per request.
+    /// The provider is held in memory; credentials never enter the row.
+    pub fn add_with_auth(
+        &self,
+        request: AddDownloadRequest,
+        auth: AuthHeaderProvider,
+    ) -> Result<Download, EngineError> {
+        self.insert_download(request, None, Some(auth))
+    }
+
+    /// Attaches an auth header provider to an existing download. The desktop
+    /// shell uses it to re-arm credentials on rows resumed after a restart.
+    pub fn set_auth_provider(&self, id: &str, provider: AuthHeaderProvider) {
+        if let Ok(mut providers) = self.inner.auth_providers.lock() {
+            providers.insert(id.to_string(), provider);
+        }
     }
 
     /// Adds a media-page request and queues it.
@@ -274,7 +305,7 @@ impl DownloadEngine {
         request: AddDownloadRequest,
         options: MediaRequestOptions,
     ) -> Result<Download, EngineError> {
-        self.insert_download(request, Some(options))
+        self.insert_download(request, Some(options), None)
     }
 
     // --- review queue --------------------------------------------------------
@@ -625,6 +656,7 @@ impl DownloadEngine {
         &self,
         request: AddDownloadRequest,
         media: Option<MediaRequestOptions>,
+        auth: Option<AuthHeaderProvider>,
     ) -> Result<Download, EngineError> {
         validate_url(&request.url)?;
         let requested_filename = request.filename.clone();
@@ -668,6 +700,7 @@ impl DownloadEngine {
                 }
             });
         let now = now_ms();
+        let scheduled_start_at = request.scheduled_start_at;
         let id = uuid::Uuid::new_v4().to_string();
         let priority = self.next_priority()?;
         // `add_media` carries the media shape in MediaRequestOptions rather
@@ -704,7 +737,11 @@ impl DownloadEngine {
             last_modified: None,
             content_type: None,
             category: request.category.unwrap_or(DownloadCategory::Other),
-            status: DownloadStatus::Queued,
+            status: if scheduled_start_at.is_some_and(|at| at > now) {
+                DownloadStatus::Scheduled
+            } else {
+                DownloadStatus::Queued
+            },
             downloaded_bytes: 0,
             expected_checksum: request.expected_checksum.map(|value| moth_core::ChecksumSpec {
                 algorithm: request
@@ -722,7 +759,7 @@ impl DownloadEngine {
             upload_speed_limit: request.upload_speed_limit,
             torrent_files: request.torrent_files,
             quota_bytes: None,
-            scheduled_start_at: request.scheduled_start_at,
+            scheduled_start_at,
             connections: request.connections,
             headers: request.headers,
             media_format,
@@ -771,8 +808,18 @@ impl DownloadEngine {
                 );
             }
         }
-        self.enqueue(&id)?;
-        self.pump();
+        // Attach the provider before the task can start so the very first
+        // request already carries its headers.
+        if let Some(provider) = auth {
+            if let Ok(mut providers) = self.inner.auth_providers.lock() {
+                providers.insert(id.clone(), provider);
+            }
+        }
+        // A scheduled row waits for the scheduler tick instead of the queue.
+        if download.status != DownloadStatus::Scheduled {
+            self.enqueue(&id)?;
+            self.pump();
+        }
         Ok(download)
     }
 
@@ -868,6 +915,9 @@ impl DownloadEngine {
         self.dequeue(id);
         if let Ok(mut pending) = self.inner.media_requests.lock() {
             pending.remove(id);
+        }
+        if let Ok(mut providers) = self.inner.auth_providers.lock() {
+            providers.remove(id);
         }
         let download = self.require_download(id)?;
         let parked = self
@@ -1997,12 +2047,16 @@ impl DownloadEngine {
                             .is_ok()
                         {
                             let _ = self.enqueue(id);
+                            self.emit_scheduler_fired(id, now);
                             should_pump = true;
                         }
                     }
                     Ok(download) if download.status == DownloadStatus::Queued => {
-                        let _ = self.enqueue(id);
-                        should_pump = true;
+                        if !self.queue_contains(id) {
+                            let _ = self.enqueue(id);
+                            self.emit_scheduler_fired(id, now);
+                            should_pump = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2071,6 +2125,47 @@ impl DownloadEngine {
         context
     }
 
+    /// Starts downloads whose scheduled start time has arrived. Runs next to
+    /// the queue-plan tick; a `Scheduled` row is otherwise never dequeued.
+    fn tick_scheduled_downloads(&self) {
+        let now = now_ms();
+        let due: Vec<String> = match self
+            .lock_db()
+            .and_then(|db| DownloadRepository::new(&db).list().map_err(db_error))
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| {
+                    row.status == DownloadStatus::Scheduled
+                        && row.scheduled_start_at.is_some_and(|at| at <= now)
+                })
+                .map(|row| row.id)
+                .collect(),
+            Err(_) => return,
+        };
+        let mut should_pump = false;
+        for id in due {
+            if self
+                .patch(&id, &DownloadPatch::new().status(DownloadStatus::Queued))
+                .is_ok()
+            {
+                let _ = self.enqueue(&id);
+                self.emit_scheduler_fired(&id, now);
+                should_pump = true;
+            }
+        }
+        if should_pump {
+            self.pump();
+        }
+    }
+
+    fn emit_scheduler_fired(&self, id: &str, at: i64) {
+        let _ = self.inner.events.send(EngineEvent::SchedulerFired {
+            id: id.to_string(),
+            at,
+        });
+    }
+
     fn start_scheduler(&self) {
         let Ok(mut slot) = self.inner.scheduler.lock() else {
             return;
@@ -2088,6 +2183,7 @@ impl DownloadEngine {
                     break;
                 }
                 engine.tick_queue_plans();
+                engine.tick_scheduled_downloads();
             }
         });
         *slot = Some(handle);
@@ -2285,16 +2381,67 @@ impl DownloadEngine {
         self.inner.pumping.store(false, Ordering::SeqCst);
     }
 
+/// Rebuilds the media shape from a persisted row when the in-memory request
+/// is gone (engine restart, review round-trip). Cookies and referer are never
+/// persisted, so a rebuilt request has none.
+fn media_request_from_download(download: &Download) -> Option<MediaRequestOptions> {
+    if download.media_format.is_none()
+        && download.video_quality.is_none()
+        && download.audio_format.is_none()
+    {
+        return None;
+    }
+    let mut options = MediaRequestOptions::default();
+    options.format = match download.media_format.as_deref() {
+        Some("audio") => VideoCaptureFormat::Audio,
+        _ => VideoCaptureFormat::Video,
+    };
+    if let Some(quality) = download.video_quality {
+        options.video_quality = quality;
+    }
+    options.audio_format = match download.audio_format.as_deref() {
+        Some("source") => AudioOutputFormat::Source,
+        _ => AudioOutputFormat::Mp3,
+    };
+    options.subtitle_languages = download.subtitle_languages.clone();
+    Some(options)
+}
+
     fn spawn_task(&self, download: Download) {
         let id = download.id.clone();
         let cancel = CancelToken::new();
+        let auth_headers = self
+            .inner
+            .auth_providers
+            .lock()
+            .ok()
+            .and_then(|providers| providers.get(&id).cloned());
         let media = self
             .inner
             .media_requests
             .lock()
             .ok()
             .and_then(|pending| pending.get(&id).cloned());
-        let media_request = media.as_ref().map(|pending| pending.request.clone());
+        let media_request = media
+            .as_ref()
+            .map(|pending| pending.request.clone())
+            // The in-memory request is gone after a restart. Rebuild it from
+            // the row only when the URL actually looks like a page; a stored
+            // shape on a direct file must not divert the transfer.
+            .or_else(|| {
+                if preview::classify_url(&download.url) == PreviewKind::Page {
+                    Self::media_request_from_download(&download)
+                } else {
+                    None
+                }
+            });
+        // A known media-page host is resolvable even when no format was sent:
+        // the resolver picks its default shape. Unknown extensionless URLs
+        // stay on the HTTP path because they are often direct files.
+        let media_request = media_request.or_else(|| {
+            preview::is_known_page_host(&preview::host_of(&download.url))
+                .then(MediaRequestOptions::default)
+        });
         let saved_resolution = media.as_ref().and_then(|pending| pending.resolution.clone());
         let route = route_task_source(&download.url, media_request.is_some());
         let torrent = (route == TaskRoute::Torrent).then(TorrentControl::new);
@@ -2393,7 +2540,7 @@ impl DownloadEngine {
                                             http,
                                             cancel: cancel_task,
                                             emit,
-                                            auth_headers: None,
+                                            auth_headers,
                                         };
                                         let mut task = DownloadTask::new(ctx, next.clone());
                                         let outcome = task.run().await;
@@ -2428,7 +2575,7 @@ impl DownloadEngine {
                         http,
                         cancel: cancel_task,
                         emit,
-                        auth_headers: None,
+                        auth_headers,
                     };
                     let mut task = DownloadTask::new(ctx, download);
                     task.run().await
@@ -2443,6 +2590,9 @@ impl DownloadEngine {
             if engine.is_completed(&task_id) {
                 if let Ok(mut pending) = engine.inner.media_requests.lock() {
                     pending.remove(&task_id);
+                }
+                if let Ok(mut providers) = engine.inner.auth_providers.lock() {
+                    providers.remove(&task_id);
                 }
             }
             let _ = engine.running().remove(&task_id);

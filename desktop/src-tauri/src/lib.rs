@@ -5,22 +5,26 @@
 //! broadcasts are re-emitted as Tauri events with the same `moth:event:*`
 //! names the renderer already subscribes to.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use moth_core::job_spec::{self, JobSpecEntry, SpecOptions};
 use moth_core::{
     AddDownloadRequest, ChecksumAlgorithm, CreateQueuePlanRequest, Download, DownloadStatus,
-    EngineError, ErrorCode, TransferSettings,
+    EngineError, ErrorCode, QueuePlanEndAction, QueuePlanMode, QueuePlanStrategy,
+    TransferSettings,
 };
 use moth_db::schema::migrate;
 use moth_db::{
     Database, DownloadPatch, DownloadRepository, QueuePlanRepository, SettingsRepository,
 };
 use moth_engine::checksum::{digest_matches, hash_bytes, hash_file};
-use moth_engine::{DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport};
+use moth_engine::{
+    AuthHeaderProvider, DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport,
+};
 use moth_huggingface::{
     hugging_face_download_requests, inspect as inspect_hugging_face, parse_repo_url, repo_url,
     HuggingFaceAuthStore, Inspection, KeyringSecretStore, ReqwestJsonFetcher,
@@ -39,10 +43,15 @@ use moth_media_service::{
 };
 use moth_net::{ClientOptions, FileRequest, Header, HeaderValue, HttpClient};
 use moth_torrent::MAX_METAINFO_BYTES;
-use moth_video::{AudioOutputFormat, EnsureHelpersOptions, VideoCaptureFormat};
+use moth_video::{
+    AudioOutputFormat, EnsureHelpersOptions, HttpHelperSource, PlaylistPreviewOptions,
+    StdProcessRunner, VideoCaptureFormat, ensure_yt_dlp_helper, resolve_playlist,
+};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+
+mod deeplink;
 
 const SETTINGS_KEY: &str = "appSettings";
 
@@ -58,6 +67,10 @@ const EVENT_RECOVERY_REPORT: &str = "moth:event:recovery:report";
 const EVENT_QUEUE_PLANS_CHANGED: &str = "moth:event:queuePlans:changed";
 const EVENT_SETTINGS_CHANGED: &str = "moth:event:settings:changed";
 const EVENT_MEDIA_UPDATED: &str = "moth:event:media:updated";
+const EVENT_DOWNLOAD_LOG: &str = "moth:event:download:log";
+const EVENT_LOG_LINE: &str = "moth:event:log:line";
+const EVENT_SCHEDULER_FIRED: &str = "moth:event:scheduler:fired";
+const EVENT_THEME_CHANGED: &str = "moth:event:theme:changed";
 
 pub struct AppState {
     engine: DownloadEngine,
@@ -79,6 +92,9 @@ pub struct AppState {
     /// Loopback ingest endpoint owned by the shell, plus the token it was
     /// started with so a token change restarts it.
     ingest: Mutex<IngestSlot>,
+    /// Helper options (yt-dlp/FFmpeg locations and pinned versions), kept so
+    /// shell-level resolvers such as playlist preview use the same binaries.
+    video_options: EnsureHelpersOptions,
 }
 
 #[derive(Default)]
@@ -223,7 +239,7 @@ async fn init_state(
     let engine = DownloadEngine::new(db, transfer, HttpClient::new()?)?;
     // Media helper binaries live under the app data dir unless the user chose
     // another folder; versions are pinned by the persisted settings.
-    engine.set_video_options(EnsureHelpersOptions {
+    let video_options = EnsureHelpersOptions {
         user_data_dir: data_dir.clone(),
         helper_dir: settings
             .get("helperDir")
@@ -243,17 +259,41 @@ async fn init_state(
         on_progress: None,
         platform: None,
         path_dirs: None,
-    });
+    };
+    engine.set_video_options(video_options.clone());
     // The limiter starts unlimited; honour the persisted global cap.
     let _ = engine.set_global_speed_limit(
         settings
             .get("globalSpeedLimit")
             .and_then(Value::as_u64),
     );
-    let report = engine.start().await?;
 
     // Fresh connection for metadata reads.
     let metadata_db = Database::open(&db_path)?;
+
+    // Restore the Hugging Face token from the OS vault. An unavailable vault
+    // is not fatal: the store simply stays memory-only. Re-attach it to
+    // unfinished rows before start() resumes them - the provider lives in
+    // memory only, and a gated repo rejects anonymous requests.
+    let hf_auth = HuggingFaceAuthStore::new(KeyringSecretStore::new());
+    let _ = hf_auth.load();
+    if hf_auth.get_token().is_some() {
+        let provider = hugging_face_auth_provider(hf_auth.get_token());
+        if let Ok(rows) = DownloadRepository::new(&metadata_db).list() {
+            for row in rows {
+                if row.url.starts_with("https://huggingface.co/")
+                    && !matches!(
+                        row.status,
+                        DownloadStatus::Completed | DownloadStatus::Canceled
+                    )
+                {
+                    engine.set_auth_provider(&row.id, provider.clone());
+                }
+            }
+        }
+    }
+
+    let report = engine.start().await?;
 
     // Media metadata service: its own connection (WAL allows it), artwork
     // stored under the app-data directory.
@@ -278,10 +318,8 @@ async fn init_state(
             .unwrap_or(false),
     }));
 
-    // Restore the Hugging Face token from the OS vault. An unavailable vault
-    // is not fatal: the store simply stays memory-only.
-    let hf_auth = HuggingFaceAuthStore::new(KeyringSecretStore::new());
-    let _ = hf_auth.load();
+    // Restore the Hugging Face token from the OS vault is done before
+    // `engine.start()` so resumed rows already carry their auth provider.
 
     let logs_dir = app
         .path()
@@ -325,6 +363,7 @@ async fn init_state(
         started_at: now_ms(),
         pending_diagnostic: Mutex::new(None),
         ingest: Mutex::new(IngestSlot::default()),
+        video_options,
     })
 }
 
@@ -863,6 +902,26 @@ fn forward_engine_event(app: &AppHandle, engine: &DownloadEngine, event: EngineE
             let _ = app.emit(EVENT_DOWNLOAD_REMOVED, json!({ "ids": [id] }));
             emit_stats(app, engine);
         }
+        EngineEvent::SchedulerFired { id, at } => {
+            let _ = app.emit(EVENT_SCHEDULER_FIRED, json!({ "id": id, "at": at }));
+            emit_log_line(
+                app,
+                "info",
+                "scheduler",
+                format!("Scheduled start fired for {id}"),
+                Some(json!({ "id": id, "at": at })),
+            );
+        }
+        EngineEvent::DownloadLog { id, line } => {
+            let _ = app.emit(EVENT_DOWNLOAD_LOG, json!({ "id": id, "line": line }));
+            emit_log_line(
+                app,
+                "warn",
+                "download",
+                line,
+                Some(json!({ "id": id })),
+            );
+        }
         EngineEvent::QueueChanged => {
             if let Some(plans) = list_plans(app) {
                 let _ = app.emit(EVENT_QUEUE_PLANS_CHANGED, plans);
@@ -882,6 +941,27 @@ fn emit_stats(app: &AppHandle, engine: &DownloadEngine) {
     if let Ok(value) = serde_json::to_value(engine.get_stats()) {
         let _ = app.emit(EVENT_ENGINE_STATS, value);
     }
+}
+
+/// Pushes one line to the renderer's log stream. `scope` names the producer
+/// ("scheduler", "settings", "download"); `data` carries structured context.
+fn emit_log_line(
+    app: &AppHandle,
+    level: &str,
+    scope: &str,
+    message: impl Into<String>,
+    data: Option<Value>,
+) {
+    let mut payload = json!({
+        "timestamp": now_ms(),
+        "level": level,
+        "scope": scope,
+        "message": message.into(),
+    });
+    if let Some(data) = data {
+        payload["data"] = data;
+    }
+    let _ = app.emit(EVENT_LOG_LINE, payload);
 }
 
 fn emit_download(app: &AppHandle, download: &Download) {
@@ -1269,9 +1349,55 @@ async fn dispatch(
         }
 
         // --- media previews --------------------------------------------------
-        "moth:media:playlistPreview" => Err(unavailable(
-            "Playlist preview needs a yt-dlp playlist resolver, which the moth-video crate does not expose",
-        )),
+        "moth:media:playlistPreview" => {
+            let url = arg_str(&args, "url")?;
+            let runner = StdProcessRunner::new();
+            let helper_source = HttpHelperSource::new().map_err(engine_error)?;
+            let helper = ensure_yt_dlp_helper(&helper_source, &runner, &state.video_options)
+                .await
+                .map_err(engine_error)?;
+            let preview = resolve_playlist(
+                &runner,
+                &helper.yt_dlp_path,
+                &url,
+                &PlaylistPreviewOptions::default(),
+            )
+            .await
+            .map_err(engine_error)?;
+            // Mark entries already present in the download history so the
+            // dialog can preselect only new items.
+            let known = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| internal("Database lock poisoned"))?;
+                DownloadRepository::new(&db).list().map_err(db_error)?
+            };
+            let entries: Vec<Value> = preview
+                .entries
+                .iter()
+                .map(|entry| {
+                    let already_downloaded = known.iter().any(|row| {
+                        row.url == entry.url
+                            || row.final_url.as_deref() == Some(entry.url.as_str())
+                    });
+                    json!({
+                        "id": entry.id,
+                        "sourceKey": entry.source_key,
+                        "title": entry.title,
+                        "url": entry.url,
+                        "thumbnailUrl": entry.thumbnail_url,
+                        "durationSeconds": entry.duration_seconds,
+                        "alreadyDownloaded": already_downloaded,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "title": preview.title,
+                "entries": entries,
+                "truncated": preview.truncated,
+            }))
+        },
 
         "moth:media:checkDuplicate" => {
             // Media history is not persisted by the Rust rewrite yet; match
@@ -1344,6 +1470,16 @@ async fn dispatch(
             // The renderer sends a partial AppSettings object. Shallow merge is
             // enough: every leaf the UI edits is a top-level key, and nested
             // objects (category folders) are sent whole.
+            let previous_theme = state
+                .settings
+                .lock()
+                .ok()
+                .and_then(|settings| {
+                    settings
+                        .get("theme")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
             let merged = {
                 let mut settings = state
                     .settings
@@ -1352,6 +1488,13 @@ async fn dispatch(
                 *settings = merge_settings(Some(args), settings.clone());
                 settings.clone()
             };
+            let merged_theme = merged.get("theme").and_then(Value::as_str);
+            if previous_theme.as_deref() != merged_theme
+                && let Some(theme) = merged_theme
+            {
+                let _ = app.emit(EVENT_THEME_CHANGED, json!({ "theme": theme }));
+                emit_log_line(app, "info", "settings", format!("Theme changed to {theme}"), None);
+            }
             {
                 let db = state
                     .db
@@ -1499,7 +1642,10 @@ async fn dispatch(
             let mut downloads = Vec::with_capacity(requests.len());
             let mut download_ids = Vec::with_capacity(requests.len());
             for request in requests {
-                let download = state.engine.add(request).map_err(engine_error)?;
+                let download = state
+                    .engine
+                    .add_with_auth(request, hugging_face_auth_provider(token.clone()))
+                    .map_err(engine_error)?;
                 emit_download(app, &download);
                 download_ids.push(download.id.clone());
                 downloads.push(json!({
@@ -1538,6 +1684,23 @@ async fn dispatch(
                 .ok_or_else(|| invalid_argument("Not a Hugging Face repository URL"))?;
             open_external(&reference.source_url)?;
             Ok(Value::Null)
+        }
+
+        // --- AI job specs ---------------------------------------------------
+        // An LLM writes a JSON spec; Moth resolves it against the real tree
+        // and only then creates the downloads. Nothing pasted executes blind.
+        "moth:spec:primer" => Ok(json!(job_spec::ai_primer())),
+
+        "moth:spec:resolve" => {
+            let text = arg_str(&args, "spec")?;
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            resolve_job_spec(state, &fetcher, &text).await
+        }
+
+        "moth:spec:execute" => {
+            let text = arg_str(&args, "spec")?;
+            let fetcher = ReqwestJsonFetcher::new().map_err(engine_error)?;
+            execute_job_spec(app, state, &fetcher, &text).await
         }
 
 
@@ -1709,11 +1872,33 @@ async fn dispatch(
             Ok(ingest_info(state))
         }
 
-        "moth:deeplink:status" => Ok(json!({ "registered": false })),
+        "moth:deeplink:status" => {
+            let exe = std::env::current_exe()
+                .map_err(|error| internal(format!("Could not locate the executable: {error}")))?;
+            let mut registry = deeplink::RegExeRegistry::new();
+            let registered = deeplink::is_registered(&mut registry, &exe)
+                .map_err(|error| internal(error))?;
+            Ok(json!({ "registered": registered }))
+        }
 
-        "moth:deeplink:register" => Err(unavailable(
-            "The moth:// protocol is not registered by the Tauri shell yet",
-        )),
+        "moth:deeplink:register" => {
+            let exe = std::env::current_exe()
+                .map_err(|error| internal(format!("Could not locate the executable: {error}")))?;
+            let mut registry = deeplink::RegExeRegistry::new();
+            deeplink::register(&mut registry, &exe).map_err(|error| internal(error))?;
+            let registered = deeplink::is_registered(&mut registry, &exe)
+                .map_err(|error| internal(error))?;
+            if registered {
+                emit_log_line(
+                    app,
+                    "info",
+                    "deeplink",
+                    format!("Registered the {}:// protocol", deeplink::PROTOCOL),
+                    None,
+                );
+            }
+            Ok(json!({ "registered": registered }))
+        },
 
         "moth:app:prepareDiagnosticReport" => prepare_diagnostic(state),
         "moth:app:discardDiagnosticReport" => discard_diagnostic(state, &args),
@@ -1809,6 +1994,21 @@ fn hugging_face_enabled(state: &AppState) -> bool {
 
 /// Resolves every selected path that the first folder listing did not contain
 /// by inspecting its parent folder (a selection may span the whole repo).
+/// Auth headers for Hugging Face requests. The token is resolved per request
+/// and never persisted in the download row or its headers.
+fn hugging_face_auth_provider(token: Option<String>) -> AuthHeaderProvider {
+    Arc::new(move |url: &str| {
+        let mut headers = BTreeMap::new();
+        if let Some(token) = &token
+            && (url.starts_with("https://huggingface.co/")
+                || url.starts_with("http://huggingface.co/"))
+        {
+            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+        }
+        headers
+    })
+}
+
 async fn complete_inspection(
     fetcher: &ReqwestJsonFetcher,
     mut inspection: Inspection,
@@ -1860,6 +2060,229 @@ async fn complete_inspection(
         }
     }
     Ok(inspection)
+}
+
+// --- AI job specs -----------------------------------------------------------
+
+/// Resolves a pasted Moth job spec against reality: Hugging Face trees are
+/// re-inspected so the preview shows exactly which files will be fetched.
+async fn resolve_job_spec(
+    state: &AppState,
+    fetcher: &ReqwestJsonFetcher,
+    text: &str,
+) -> Result<Value, Value> {
+    let spec = job_spec::parse_job_spec(text).map_err(engine_error)?;
+    let token = state.hf_auth.get_token();
+    let mut jobs = Vec::with_capacity(spec.jobs.len());
+    for job in &spec.jobs {
+        jobs.push(resolve_spec_job(fetcher, job, token.as_deref()).await?);
+    }
+    Ok(json!({ "jobs": jobs }))
+}
+
+async fn resolve_spec_job(
+    fetcher: &ReqwestJsonFetcher,
+    job: &JobSpecEntry,
+    token: Option<&str>,
+) -> Result<Value, Value> {
+    let mut warnings = Vec::new();
+    let plan_name = job.plan.as_ref().map(|plan| plan.name.clone());
+
+    if parse_repo_url(&job.source).is_some() {
+        let inspection = inspect_hugging_face(fetcher, &job.source, token)
+            .await
+            .map_err(engine_error)?;
+        let paths: Vec<String> = inspection
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        let selection = job_spec::select_paths(&paths, &job.select);
+        let chosen: HashSet<&str> = selection.selected.iter().map(String::as_str).collect();
+        let total_bytes: u64 = inspection
+            .files
+            .iter()
+            .filter(|file| chosen.contains(file.path.as_str()))
+            .map(|file| file.size)
+            .sum();
+        if inspection.truncated {
+            warnings.push(
+                "The repository listing was truncated; point the source at a folder to narrow it."
+                    .to_string(),
+            );
+        }
+        if !inspection.folders.is_empty() && !selection.unmatched_include.is_empty() {
+            warnings.push(
+                "Nested folders are not listed here; a subfolder URL may match more files."
+                    .to_string(),
+            );
+        }
+        for pattern in &selection.unmatched_include {
+            warnings.push(format!("include pattern matched nothing: {pattern}"));
+        }
+        for pattern in &selection.unmatched_focus {
+            warnings.push(format!("focus pattern matched nothing: {pattern}"));
+        }
+        let selected_count = selection.selected.len();
+        let mut selected = selection.selected;
+        let truncated = selected_count > 500;
+        selected.truncate(500);
+        return Ok(json!({
+            "source": job.source,
+            "title": inspection.title,
+            "repoUrl": repo_url(&inspection.repo_ref),
+            "selected": selected,
+            "selectedCount": selected_count,
+            "totalBytes": total_bytes,
+            "unmatchedInclude": selection.unmatched_include,
+            "unmatchedFocus": selection.unmatched_focus,
+            "excludedCount": selection.excluded.len(),
+            "truncated": truncated || inspection.truncated,
+            "planName": plan_name,
+            "warnings": warnings,
+        }));
+    }
+
+    if !job.select.include.is_empty()
+        || !job.select.exclude.is_empty()
+        || !job.select.focus.is_empty()
+    {
+        warnings.push(
+            "Selection patterns only apply to Hugging Face repositories; the URL is added as one file."
+                .to_string(),
+        );
+    }
+    Ok(json!({
+        "source": job.source,
+        "title": null,
+        "repoUrl": null,
+        "selected": [job.source],
+        "selectedCount": 1,
+        "totalBytes": 0,
+        "unmatchedInclude": [],
+        "unmatchedFocus": [],
+        "excludedCount": 0,
+        "truncated": false,
+        "planName": plan_name,
+        "warnings": warnings,
+    }))
+}
+
+/// Executes a Moth job spec: resolves every job, creates the downloads and,
+/// when the job carries one, its queue plan.
+async fn execute_job_spec(
+    app: &AppHandle,
+    state: &AppState,
+    fetcher: &ReqwestJsonFetcher,
+    text: &str,
+) -> Result<Value, Value> {
+    let spec = job_spec::parse_job_spec(text).map_err(engine_error)?;
+    let token = state.hf_auth.get_token();
+    let mut downloads = Vec::new();
+    let mut plans = Vec::new();
+
+    for job in spec.jobs {
+        let mut download_ids = Vec::new();
+        if parse_repo_url(&job.source).is_some() {
+            let inspection = inspect_hugging_face(fetcher, &job.source, token.as_deref())
+                .await
+                .map_err(engine_error)?;
+            let paths: Vec<String> = inspection
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect();
+            let selected = job_spec::select_paths(&paths, &job.select).selected;
+            if selected.is_empty() {
+                return Err(invalid_argument(format!(
+                    "The spec selects no files from {}",
+                    job.source
+                )));
+            }
+            let inspection =
+                complete_inspection(fetcher, inspection, &selected, token.as_deref()).await?;
+            let requests =
+                hugging_face_download_requests(&inspection, &selected).map_err(engine_error)?;
+            if let Some(first) = requests.first() {
+                preflight_hugging_face_file(&state.http, &first.url, token.as_deref()).await?;
+            }
+            for mut request in requests {
+                apply_spec_options(&mut request, &job.options);
+                let download = state
+                    .engine
+                    .add_with_auth(request, hugging_face_auth_provider(token.clone()))
+                    .map_err(engine_error)?;
+                emit_download(app, &download);
+                download_ids.push(download.id.clone());
+                downloads.push(json!({
+                    "id": download.id,
+                    "filename": download.filename,
+                    "fileSize": download.file_size,
+                    "acceptRanges": download.accept_ranges
+                }));
+            }
+        } else {
+            let mut request = AddDownloadRequest {
+                url: job.source.clone(),
+                ..AddDownloadRequest::default()
+            };
+            apply_spec_options(&mut request, &job.options);
+            let download = state.engine.add(request).map_err(engine_error)?;
+            emit_download(app, &download);
+            download_ids.push(download.id.clone());
+            downloads.push(json!({
+                "id": download.id,
+                "filename": download.filename,
+                "fileSize": download.file_size,
+                "acceptRanges": download.accept_ranges
+            }));
+        }
+
+        if let Some(plan) = job.plan {
+            let request = CreateQueuePlanRequest {
+                name: plan.name,
+                download_ids,
+                starts_at: plan.starts_at.unwrap_or_else(|| now_ms() as i64),
+                duration_minutes: plan.duration_minutes.unwrap_or(60),
+                mode: match plan.mode.as_deref() {
+                    Some("focus") => QueuePlanMode::Focus,
+                    _ => QueuePlanMode::Window,
+                },
+                strategy: match plan.strategy.as_deref() {
+                    Some("smallestFirst") => QueuePlanStrategy::SmallestFirst,
+                    _ => QueuePlanStrategy::QueueOrder,
+                },
+                end_action: match plan.end_action.as_deref() {
+                    Some("continue") => QueuePlanEndAction::Continue,
+                    _ => QueuePlanEndAction::Pause,
+                },
+            };
+            plans.extend(state.engine.create_queue_plan(request).map_err(engine_error)?);
+        }
+    }
+
+    emit_stats(app, &state.engine);
+    Ok(json!({ "downloads": downloads, "plans": plans }))
+}
+
+/// Copies the spec's optional fields onto an add request. The engine still
+/// owns containment checks for the destination.
+fn apply_spec_options(request: &mut AddDownloadRequest, options: &SpecOptions) {
+    if let Some(destination) = &options.destination {
+        request.destination = Some(destination.clone());
+    }
+    if let Some(category) = options.category {
+        request.category = Some(category);
+    }
+    if let Some(connections) = options.connections {
+        request.connections = Some(connections);
+    }
+    if let Some(speed_limit) = options.speed_limit {
+        request.speed_limit = Some(speed_limit);
+    }
+    if let Some(scheduled_start_at) = options.scheduled_start_at {
+        request.scheduled_start_at = Some(scheduled_start_at);
+    }
 }
 
 /// One ranged request for the first selected file, so a permission failure is
@@ -2581,5 +3004,31 @@ mod tests {
         assert_eq!(status.extension_id.as_deref(), Some(identity.id.as_str()));
         assert!(extension_source_dir(&env.resources_dir)
             .is_some_and(|dir| dir.join("manifest.json").is_file()));
+    }
+
+    #[test]
+    fn spec_options_land_on_the_add_request() {
+        let mut request = AddDownloadRequest::default();
+        let options = SpecOptions {
+            destination: Some("models/example".to_string()),
+            category: Some(moth_core::DownloadCategory::Video),
+            connections: Some(4),
+            speed_limit: Some(1024),
+            scheduled_start_at: Some(42),
+        };
+        apply_spec_options(&mut request, &options);
+        assert_eq!(request.destination.as_deref(), Some("models/example"));
+        assert_eq!(request.category, Some(moth_core::DownloadCategory::Video));
+        assert_eq!(request.connections, Some(4));
+        assert_eq!(request.speed_limit, Some(1024));
+        assert_eq!(request.scheduled_start_at, Some(42));
+
+        // Absent options never clear what the caller already set.
+        let mut existing = AddDownloadRequest {
+            destination: Some("keep".to_string()),
+            ..AddDownloadRequest::default()
+        };
+        apply_spec_options(&mut existing, &SpecOptions::default());
+        assert_eq!(existing.destination.as_deref(), Some("keep"));
     }
 }

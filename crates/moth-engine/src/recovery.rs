@@ -201,15 +201,18 @@ pub async fn verify_against_disk(
     })
 }
 
-/// Unfinished downloads are candidates. Completed, canceled and review rows
-/// are left alone.
+/// Unfinished downloads are candidates. Completed, canceled, review and
+/// scheduled rows are left alone: the last has never transferred anything.
 fn is_candidate(download: &Download) -> bool {
     // BitTorrent rows have their own piece state and a per-download directory
     // instead of a partial file; the torrent engine resumes them itself.
     !moth_core::torrent::is_torrent_source(&download.url)
         && !matches!(
             download.status,
-            DownloadStatus::Completed | DownloadStatus::Canceled | DownloadStatus::Review
+            DownloadStatus::Completed
+                | DownloadStatus::Canceled
+                | DownloadStatus::Review
+                | DownloadStatus::Scheduled
         )
 }
 
