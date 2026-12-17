@@ -102,7 +102,8 @@ const specResolveResult = {
       planName: "Night queue",
       warnings: ["README.md was excluded by the spec"]
     }
-  ]
+  ],
+  warnings: []
 };
 
 const specExecuteResult = {

@@ -5,6 +5,7 @@
 //! repository agreement on the user's behalf.
 
 pub mod auth;
+pub mod command;
 pub mod file;
 pub mod inspect;
 pub mod reference;
@@ -13,6 +14,10 @@ pub mod requests;
 pub use auth::{
     HuggingFaceAccessResult, HuggingFaceAuthStatus, HuggingFaceAuthStore, KeyringSecretStore,
     MemorySecretStore, SecretStore, SecretStoreError, StoredAuth,
+};
+pub use command::{
+    HfDownloadCommand, HfDownloadConversion, HfRepoType, hf_download_command_to_job_spec,
+    parse_hf_download_command,
 };
 pub use file::{
     FileStorage, Folder, Preset, RepoFile, Shard, infer_quantization, infer_shard, matches_preset,

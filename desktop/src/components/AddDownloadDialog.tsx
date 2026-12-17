@@ -132,7 +132,14 @@ export function AddDownloadDialog({
 
   // A pasted JSON document is a Moth job spec: it replaces URL mode entirely,
   // so no URL validation, torrent detection, or preview probe runs on it.
-  const specText = text.trim().startsWith('{') ? text : null
+  // A JSON spec or a pasted Hugging Face CLI line both switch the dialog into
+  // spec mode; everything else is treated as URLs.
+  const trimmedText = text.trim()
+  const specText =
+    trimmedText.startsWith('{') ||
+    /^(?:hf|huggingface-cli)\s+download\b/.test(trimmedText)
+      ? text
+      : null
   const specMode = specText !== null
   const urls = specMode ? [] : splitUrls(text)
   const singleUrl = urls.length === 1 ? (urls[0] as string) : null
@@ -519,7 +526,7 @@ export function AddDownloadDialog({
         </>
       }
     >
-      <Field label={batch ? 'Links' : 'Link'} hint="Paste a file, video, or playlist link.">
+      <Field label={batch ? 'Links' : 'Link'} hint="Paste a file, video or playlist link, a Moth spec, or an hf download command.">
         <textarea
           value={text}
           onChange={(event) => {
@@ -587,6 +594,13 @@ export function AddDownloadDialog({
           {spec.status === 'ready' && spec.result.jobs.length === 0 ? (
             <p className="text-xs text-muted">The spec didn’t match any jobs.</p>
           ) : null}
+          {spec.status === 'ready'
+            ? spec.result.warnings.map((warning, index) => (
+                <p key={`spec-warning-${index}`} className="text-[11px] text-[color:var(--color-warn)]">
+                  {warning}
+                </p>
+              ))
+            : null}
           {spec.status === 'ready'
             ? spec.result.jobs.map((job, jobIndex) => (
                 <div

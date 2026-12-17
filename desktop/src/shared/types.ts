@@ -502,6 +502,8 @@ export interface SpecJobPreview {
 
 export interface SpecResolveResult {
   jobs: SpecJobPreview[]
+  /** Notes about the pasted input itself (e.g. an ignored hf flag). */
+  warnings: string[]
 }
 
 export interface SpecExecuteResult {

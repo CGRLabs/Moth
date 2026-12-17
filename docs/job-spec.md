@@ -108,3 +108,22 @@ Moth's Add dialog has a **Copy AI instructions** action that copies the primer
 returned by `moth:spec:primer` - paste it into the chat together with the link
 and the assistant can write a spec for you. The same text is available from the
 `ai_primer()` function in `moth-core`.
+
+## Pasting an `hf download` command
+
+The Add dialog (and `moth:spec:resolve` / `moth:spec:execute`) also accept a
+Hugging Face CLI line, so a command copied from HF docs or a browser works:
+
+```
+hf download stabilityai/stable-fast-3d --include "*.safetensors" --exclude "*.bin" --local-dir models/sf3d
+huggingface-cli download owner/repo file.safetensors config.json --revision main
+```
+
+It is converted into a job spec before anything runs: the repo id becomes the
+`source`, `--include` / `--exclude` become selection patterns, positional files
+become `focus` entries, `--revision` pins the tree and `--repo-type` picks
+model, dataset or space. A relative `--local-dir` becomes the destination; an
+absolute one is ignored with a warning (files stay inside Moth's download
+folder). `--token` is ignored - Moth uses the token stored in Windows
+Credential Manager - and unknown flags are rejected instead of guessed at.
+

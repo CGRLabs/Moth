@@ -26,8 +26,9 @@ use moth_engine::{
     AuthHeaderProvider, DownloadEngine, EngineEvent, MediaRequestOptions, RecoveryReport,
 };
 use moth_huggingface::{
-    hugging_face_download_requests, inspect as inspect_hugging_face, parse_repo_url, repo_url,
-    HuggingFaceAuthStore, Inspection, KeyringSecretStore, ReqwestJsonFetcher,
+    hf_download_command_to_job_spec, hugging_face_download_requests,
+    inspect as inspect_hugging_face, parse_repo_url, repo_url, HuggingFaceAuthStore, Inspection,
+    KeyringSecretStore, ReqwestJsonFetcher,
 };
 use moth_ingest::extension_install::{
     BrowserId, ExtensionEnv, RegExeWriter, extension_source_dir, extension_status,
@@ -2071,13 +2072,25 @@ async fn resolve_job_spec(
     fetcher: &ReqwestJsonFetcher,
     text: &str,
 ) -> Result<Value, Value> {
-    let spec = job_spec::parse_job_spec(text).map_err(engine_error)?;
+    let (spec, warnings) = spec_input_to_job_spec(text)?;
     let token = state.hf_auth.get_token();
     let mut jobs = Vec::with_capacity(spec.jobs.len());
     for job in &spec.jobs {
         jobs.push(resolve_spec_job(fetcher, job, token.as_deref()).await?);
     }
-    Ok(json!({ "jobs": jobs }))
+    Ok(json!({ "jobs": jobs, "warnings": warnings }))
+}
+
+/// The Add dialog accepts two paste shapes: a JSON job spec or a Hugging Face
+/// CLI line (`hf download ...` / `huggingface-cli download ...`).
+fn spec_input_to_job_spec(text: &str) -> Result<(job_spec::JobSpec, Vec<String>), Value> {
+    match hf_download_command_to_job_spec(text).map_err(engine_error)? {
+        Some(conversion) => Ok((conversion.spec, conversion.warnings)),
+        None => Ok((
+            job_spec::parse_job_spec(text).map_err(engine_error)?,
+            Vec::new(),
+        )),
+    }
 }
 
 async fn resolve_spec_job(
@@ -2152,6 +2165,14 @@ async fn resolve_spec_job(
                 .to_string(),
         );
     }
+    if job.source.starts_with("https://huggingface.co/")
+        || job.source.starts_with("http://huggingface.co/")
+    {
+        warnings.push(
+            "This Hugging Face URL is not a model or dataset repository (spaces are not supported yet); it is added as one file."
+                .to_string(),
+        );
+    }
     Ok(json!({
         "source": job.source,
         "title": null,
@@ -2176,7 +2197,7 @@ async fn execute_job_spec(
     fetcher: &ReqwestJsonFetcher,
     text: &str,
 ) -> Result<Value, Value> {
-    let spec = job_spec::parse_job_spec(text).map_err(engine_error)?;
+    let (spec, _warnings) = spec_input_to_job_spec(text)?;
     let token = state.hf_auth.get_token();
     let mut downloads = Vec::new();
     let mut plans = Vec::new();

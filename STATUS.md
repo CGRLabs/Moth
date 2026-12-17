@@ -1,8 +1,9 @@
 # Status
 
-Updated: 2026-12-17 - AI job specs (paste-a-spec UI, resolve/execute channels), Hugging Face
-auth on gated downloads, playlist preview, `moth://` registration, scheduler/log/theme
-events and extension media routing wired; full workspace gate re-run (715 tests green).
+Updated: 2026-12-17 - `hf download` command paste, AI job specs (paste-a-spec UI,
+resolve/execute channels), Hugging Face auth on gated downloads, playlist preview,
+`moth://` registration, scheduler/log/theme events and extension media routing wired;
+full workspace gate re-run (738 tests green).
 
 ## Milestones
 
@@ -25,13 +26,13 @@ events and extension media routing wired; full workspace gate re-run (715 tests 
 | moth-engine | writer, checksums, recovery, task, queue, plans, scheduler events, per-download auth, torrent routing | 87 |
 | moth-ingest | loopback ingest + agent API, extension media routing | 41 |
 | moth-media | ID3 / MP4 / FLAC / Ogg tags, artwork | 67 |
-| moth-huggingface | URL parsing, tree inspection, batch requests, OS-vault auth | 52 |
+| moth-huggingface | URL parsing, tree inspection, batch requests, OS-vault auth, hf command parsing | 75 |
 | moth-torrent | native librqbit engine | 43 |
 | moth-media-service | metadata precedence, artwork, tag writing | 16 |
 | moth-video | yt-dlp/ffmpeg pipeline, playlist resolver, validation, helpers | 105 |
 | moth-app | `moth download`, `moth serve`, `moth hf`, `moth import` | build |
 
-`cargo test --workspace`: 715 tests passing, re-run 2026-12-17. The desktop shell is its own
+`cargo test --workspace`: 738 tests passing, re-run 2026-12-17. The desktop shell is its own
 workspace and adds 13 tests (`cargo test --lib` in `desktop/src-tauri`). On a 16 GB machine use
 `-j 2`: default build parallelism can exhaust memory during test codegen.
 
@@ -43,7 +44,10 @@ the source and previews exactly which files match before `moth:spec:execute`
 creates the downloads and optional queue plan; nothing pasted runs blind. The
 format (include/exclude/focus globs, options, plans, limits) is documented in
 `docs/job-spec.md`, and the primer is served by `moth:spec:primer` /
-`moth-core`'s `ai_primer()`.
+`moth-core`'s `ai_primer()`. The dialog also accepts a pasted Hugging Face CLI
+line (`hf download owner/repo --include ... --local-dir ...`), converted to the
+same spec first; `--token` is ignored in favour of the vault token and unknown
+flags are rejected.
 
 ## Desktop shell (`desktop/`)
 
