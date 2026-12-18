@@ -1,9 +1,10 @@
 # Status
 
-Updated: 2026-12-17 - `hf download` command paste, AI job specs (paste-a-spec UI,
-resolve/execute channels), Hugging Face auth on gated downloads, playlist preview,
-`moth://` registration, scheduler/log/theme events and extension media routing wired;
-full workspace gate re-run (738 tests green).
+Updated: 2026-12-18 - sequential streaming fallback for servers that disclose no file
+size (chunked responses like codeload); `hf download` command paste, AI job specs,
+Hugging Face auth on gated downloads, playlist preview, `moth://` registration,
+scheduler/log/theme events and extension media routing; full workspace gate re-run
+(739 tests green).
 
 ## Milestones
 
@@ -23,7 +24,7 @@ full workspace gate re-run (738 tests green).
 | moth-core | types, planner, rate limiter, backoff, plans, queue plans, torrent source parsing, job specs | 221 |
 | moth-db | SQLite driver, schema, repositories | 51 |
 | moth-net | probe / range / file HTTP transport | 32 |
-| moth-engine | writer, checksums, recovery, task, queue, plans, scheduler events, per-download auth, torrent routing | 87 |
+| moth-engine | writer, checksums, recovery, task, queue, plans, scheduler events, per-download auth, unsized streaming fallback, torrent routing | 88 |
 | moth-ingest | loopback ingest + agent API, extension media routing | 41 |
 | moth-media | ID3 / MP4 / FLAC / Ogg tags, artwork | 67 |
 | moth-huggingface | URL parsing, tree inspection, batch requests, OS-vault auth, hf command parsing | 75 |
@@ -32,7 +33,7 @@ full workspace gate re-run (738 tests green).
 | moth-video | yt-dlp/ffmpeg pipeline, playlist resolver, validation, helpers | 105 |
 | moth-app | `moth download`, `moth serve`, `moth hf`, `moth import` | build |
 
-`cargo test --workspace`: 738 tests passing, re-run 2026-12-17. The desktop shell is its own
+`cargo test --workspace`: 739 tests passing, re-run 2026-12-18. The desktop shell is its own
 workspace and adds 13 tests (`cargo test --lib` in `desktop/src-tauri`). On a 16 GB machine use
 `-j 2`: default build parallelism can exhaust memory during test codegen.
 
@@ -84,6 +85,8 @@ needs single-instance support.
 - Hugging Face downloads carry the OS-vault token per request on gated repos
   (in memory only, never in the row); proven with a local server that rejects
   anonymous requests.
+- A chunked response with no disclosed size (codeload-style) streamed to a valid
+  file through the real CLI and a raw chunked test server.
 - GUI parity baseline in `docs/baseline`.
 - Windows installers (NSIS + MSI) built; `moth import` migrated a real legacy database
   (19 downloads, 3958 chunks, 30 settings, 18 media rows, zero warnings).
@@ -105,4 +108,6 @@ needs single-instance support.
 - The agent API (`moth serve`) has no written reference in `docs/`; its add response
   reports `fileSize: 0` before the probe, and downloads land in the categorized
   subfolder of `--download-dir`.
+- Sequential streaming (servers with no disclosed size) has no resume: a
+  pause, cancel or crash restarts that download from byte zero.
 - Torrent speed limits are applied at add time only.

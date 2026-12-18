@@ -37,6 +37,7 @@ use moth_db::{
 use moth_net::{
     CancelToken, ClientOptions, FileRequest, Header, HeaderValue, HttpClient, RangeRequest,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
@@ -144,6 +145,10 @@ pub struct DownloadTask {
     paused: bool,
     quota_reached: bool,
     running: bool,
+    /// The server disclosed no size, so the body is written sequentially.
+    streaming: bool,
+    /// The stream ended at EOF (as opposed to pause, cancel or quota).
+    stream_complete: bool,
     started_at: Instant,
 }
 
@@ -166,6 +171,8 @@ impl DownloadTask {
             paused: false,
             quota_reached: false,
             running: false,
+            streaming: false,
+            stream_complete: false,
             started_at: Instant::now(),
         }
     }
@@ -234,6 +241,9 @@ impl DownloadTask {
 
     async fn run_inner(&mut self) -> Result<(), EngineError> {
         self.prepare().await?;
+        if self.streaming {
+            return self.run_stream().await;
+        }
         if self.has_reached_quota() {
             self.stop_for_quota();
             self.set_status(
@@ -257,6 +267,98 @@ impl DownloadTask {
     }
 
     // --- preparation ---------------------------------------------------------
+
+    /// Sequential fallback for servers that disclose no size: write the body
+    /// straight to the temp file until EOF, then promote it like any download.
+    async fn run_stream(&mut self) -> Result<(), EngineError> {
+        self.set_status(DownloadStatus::Downloading, None);
+        self.stream_transfer().await?;
+        if self.stream_complete {
+            // The real size is only known now.
+            self.file_size = self.downloaded_bytes;
+            self.finalise().await
+        } else {
+            self.set_status(
+                DownloadStatus::Paused,
+                self.quota_reached.then_some(
+                    "Download quota reached. Increase or clear the quota to continue.",
+                ),
+            );
+            Ok(())
+        }
+    }
+
+    /// Streams the full body into the temp file, honouring the rate limiter,
+    /// quota and cancellation. No chunk rows exist for this transfer.
+    async fn stream_transfer(&mut self) -> Result<(), EngineError> {
+        let request =
+            FileRequest::new(self.download.url.clone()).with_options(self.client_options());
+        let mut response = self.ctx.http.open_file(request).await?;
+        let mut file = tokio::fs::File::create(&self.download.temp_path).await?;
+        let mut written = 0_u64;
+        let mut last_tick = Instant::now();
+        self.stream_complete = false;
+        loop {
+            let chunk = match response.body.next_chunk().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(error)) => {
+                    if self.ctx.cancel.is_cancelled() {
+                        break;
+                    }
+                    return Err(error);
+                }
+                None => {
+                    self.stream_complete = true;
+                    break;
+                }
+            };
+            if self.ctx.cancel.is_cancelled() {
+                break;
+            }
+            let mut take = chunk.len() as u64;
+            if let Some(quota) = self.download.quota_bytes {
+                let remaining = quota.saturating_sub(written);
+                if remaining == 0 {
+                    self.quota_reached = true;
+                    break;
+                }
+                if take > remaining {
+                    take = remaining;
+                    self.quota_reached = true;
+                }
+            }
+            if take > 0 {
+                let wait = self.lock_limiter()?.reserve(&self.id, take);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                file.write_all(&chunk[..take as usize]).await?;
+                written += take;
+                self.downloaded_bytes = written;
+            }
+            if last_tick.elapsed() >= Duration::from_millis(TELEMETRY_INTERVAL_MS) {
+                let speed = self.meter.update(written);
+                let _ = self.ctx.emit.send(TaskEvent::Progress(TaskProgress {
+                    id: self.id.clone(),
+                    downloaded_bytes: written,
+                    file_size: 0,
+                    speed,
+                    eta: None,
+                    chunks_complete: 0,
+                    chunks_total: 0,
+                    chunk_bitmap: Vec::new(),
+                    active_connections: 1,
+                }));
+                last_tick = Instant::now();
+            }
+            if self.quota_reached {
+                break;
+            }
+        }
+        file.sync_all().await?;
+        drop(file);
+        Ok(())
+    }
 
     async fn prepare(&mut self) -> Result<(), EngineError> {
         let mut stored_chunks = {
@@ -311,10 +413,27 @@ impl DownloadTask {
         }
 
         if self.file_size == 0 {
-            return Err(EngineError::new(
-                ErrorCode::PreconditionFailed,
-                "Server did not disclose the file size; cannot plan ranges",
-            ));
+            // A server that discloses no size (chunked responses, generated
+            // zips) cannot be range-planned. Stream it sequentially instead:
+            // no chunk map and no resume - a retry starts at byte zero, and
+            // the row's stale progress is discarded.
+            self.streaming = true;
+            self.downloaded_bytes = 0;
+            {
+                let db = self.lock_db()?;
+                ChunkRepository::new(&db)
+                    .replace_all(&self.id, &[])
+                    .map_err(db_error)?;
+                DownloadRepository::new(&db)
+                    .update(
+                        &self.id,
+                        &DownloadPatch::new().downloaded_bytes(0).file_size(0),
+                    )
+                    .map_err(db_error)?;
+            }
+            self.meter.rebase(0);
+            info!(id = %self.id, "Server disclosed no size; using a sequential stream");
+            return Ok(());
         }
 
         // Load or build the chunk map.
@@ -693,6 +812,7 @@ impl DownloadTask {
                         .status(DownloadStatus::Completed)
                         .final_path(Some(&final_path))
                         .completed_at(Some(now_ms() as i64))
+                        .file_size(self.file_size)
                         .downloaded_bytes(self.file_size)
                         .error(None, None),
                 )
