@@ -72,6 +72,10 @@ line, recovery report, media updated, scheduler fired, theme changed, queue plan
 changed. Deep-link *handoff* (a `moth://` URL reaching the running instance) still
 needs single-instance support.
 
+The NSIS installer ships the CLI as `moth.exe` next to the app and adds the
+install folder to the per-user PATH (removed on uninstall); the MSI ships the CLI
+without the PATH hook. `npm run stage-cli` builds and stages the sidecar.
+
 ## Proven end to end
 
 - Hard-killed 32 MiB transfer resumed to a byte-identical SHA-256 output.

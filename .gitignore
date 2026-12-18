@@ -4,3 +4,4 @@ node_modules/
 *.png.tmp
 .DS_Store
 tmp/
+desktop/src-tauri/binaries/

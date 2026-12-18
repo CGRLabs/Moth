@@ -34,6 +34,22 @@ cargo build
 
 Packaging is wired (M5): `npm run tauri build` produces the NSIS and MSI installers.
 
+### CLI sidecar
+
+The desktop installer ships the `moth` CLI next to the app. `npm run stage-cli`
+builds `moth-app` in release and copies it to
+`src-tauri/binaries/moth-<target-triple>.exe` (Tauri's externalBin naming rule);
+`npm run tauri build` runs it automatically before the frontend build. Set
+`MOTH_CLI_BINARY` to stage an existing binary instead of building (cross
+builds) and `MOTH_TARGET_TRIPLE` to override the resolved host triple. Run
+`npm run stage-cli` once before `npm run tauri dev`, since the dev build also
+expects the sidecar.
+
+The NSIS installer appends the install folder to the per-user PATH
+(`HKCU\Environment`, REG_EXPAND_SZ, no duplicates) through
+`src-tauri/installer-hooks.nsh` and removes that entry again on uninstall. The
+MSI ships `moth.exe` too but does not touch PATH.
+
 ## How the bridge works
 
 The Electron preload exposed `window.moth.invoke.<method>` and
