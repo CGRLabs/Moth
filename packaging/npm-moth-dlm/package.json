@@ -1,0 +1,27 @@
+{
+  "name": "moth-dlm",
+  "version": "0.1.0",
+  "description": "Moth Download Manager CLI - fast, crash-safe downloads from the terminal",
+  "license": "MIT",
+  "bin": {
+    "moth": "bin/moth.js"
+  },
+  "files": [
+    "bin/moth.js",
+    "native/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CGRLabs/Moth.git"
+  },
+  "keywords": [
+    "download",
+    "downloader",
+    "cli",
+    "moth"
+  ]
+}

@@ -1,0 +1,2 @@
+# Staged native binaries are copied in before `npm publish`, never committed.
+native/

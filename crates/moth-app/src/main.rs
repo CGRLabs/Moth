@@ -34,7 +34,7 @@ async fn main() {
 async fn run() -> Result<(), EngineError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("download") => download(&args[1..]).await,
+        Some("download") | Some("dl") => download(&args[1..]).await,
         Some("serve") => serve(&args[1..]).await,
         Some("hf") => hf(&args[1..]).await,
         Some("import") => import_legacy(&args[1..]).await,
@@ -53,7 +53,7 @@ fn print_help() {
     println!("moth {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage:");
-    println!("  moth download <url> --output <file> [options]");
+    println!("  moth download <url> --output <file> [options]   (alias: moth dl)");
     println!("  moth serve [--data-dir <dir>] [--port <port>] [--download-dir <dir>]");
     println!("  moth hf <huggingface-url>");
     println!("  moth import <legacy-moth.db> [--data-dir <dir>]");

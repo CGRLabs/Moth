@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moth-dlm"
+version = "0.1.0"
+description = "Moth Download Manager CLI - fast, crash-safe downloads from the terminal"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["download", "downloader", "cli", "moth"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Repository = "https://github.com/CGRLabs/Moth"
+
+[project.scripts]
+moth = "moth_dlm.cli:main"
+
+[tool.setuptools]
+packages = ["moth_dlm"]
+
+[tool.setuptools.package-data]
+moth_dlm = ["native/*/*"]
